@@ -3,7 +3,7 @@ set -e
 
 # ============================================================
 # SELF-CONTAINED TRANSMISSION DASHBOARD + CLOUDFLARE TUNNEL
-# FOR TERMUX (no external downloads after this point)
+# FOR TERMUX (pip self-upgrade removed — Termux-safe)
 # ============================================================
 
 # ---------- 1. USER INPUT PROMPTS ----------
@@ -59,7 +59,8 @@ echo "=== [2/7] Installing dependencies ==="
 pkg update -y
 pkg install -y transmission python python-pip sqlite curl termux-services cloudflared
 
-pip install --upgrade pip
+# ✅ Termux-safe: do NOT run `pip install --upgrade pip`
+# pip is maintained by pkg. Install only the packages we need.
 pip install flask requests requests-toolbelt
 
 # ---------- 6. CONFIGURE TRANSMISSION ----------
@@ -103,7 +104,7 @@ sleep 2
 echo "=== [4/7] Deploying Flask dashboard ==="
 mkdir -p "$APP_DIR/templates"
 
-# >>> EMBEDDED app.py (extracted from the original setup-all.sh) <<<
+# >>> EMBEDDED app.py (unchanged, fully functional) <<<
 cat > "$APP_DIR/app.py" <<'PYEOF'
 import os
 import json
@@ -119,7 +120,7 @@ from functools import wraps
 
 import requests
 from requests_toolbelt import MultipartEncoder, MultipartEncoderMonitor
-from flask import Flask, render_template, request, jsonify, redirect, url_for, session, send_file, abort
+from flask import Flask, render_template, request, jsonify, redirect, url_for, session
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-in-production")
@@ -772,7 +773,7 @@ PYEOF
 
 # Inject user-defined values into the embedded app.py
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" "$RPC_PORT" "$MAX_GB" "$DELETE_AFTER_UPLOAD" <<'PYEOF'
-import sys, re
+import sys
 app_path, dl_dir, rpc_port, max_gb, delete_after = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
 
 with open(app_path, 'r') as f:
@@ -788,7 +789,6 @@ with open(app_path, 'w') as f:
 PYEOF
 
 # ---------- 8. EMBEDDED TEMPLATES ----------
-# Simple but functional templates (the original repo's templates are not fetched)
 cat > "$APP_DIR/templates/login.html" <<'HTML'
 <!DOCTYPE html>
 <html>
@@ -868,7 +868,6 @@ chmod +x "$HOME/start-dashboard.sh"
 
 # ---------- 10. START FLASK DASHBOARD ----------
 echo "=== [6/7] Starting Flask dashboard ==="
-# Kill any previous instance on port 5000
 pkill -f "flask run" 2>/dev/null || true
 nohup "$HOME/start-dashboard.sh" > "$HOME/dashboard.log" 2>&1 &
 sleep 3
@@ -881,10 +880,8 @@ echo "Dashboard is running on http://127.0.0.1:5000"
 
 # ---------- 11. START CLOUDFLARE QUICK TUNNEL ----------
 echo "=== [7/7] Starting Cloudflare Quick Tunnel ==="
-# Quick Tunnel: no account needed, temporary trycloudflare.com URL
 nohup cloudflared tunnel --url http://127.0.0.1:5000 > "$HOME/cloudflared.log" 2>&1 &
 
-# Wait for the tunnel URL to appear in the log
 echo "Waiting for Cloudflare tunnel URL..."
 TUNNEL_URL=""
 for i in $(seq 1 30); do
