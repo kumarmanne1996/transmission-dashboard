@@ -3,7 +3,7 @@ set -e
 
 # ============================================================
 # SELF-CONTAINED TRANSMISSION DASHBOARD + CLOUDFLARE TUNNEL
-# FOR TERMUX (with auto-cleanup + boolean fix)
+# FOR TERMUX  (no termux-services dependency; direct daemon start)
 # ============================================================
 
 # ---------- 1. USER INPUT PROMPTS ----------
@@ -46,37 +46,28 @@ RESUME_DIR="$CONFIG_DIR/resume"
 # ---------- 3. STOP EXISTING SERVICES (AUTO-CLEANUP) ----------
 echo "=== [0/8] Stopping any running services ==="
 
-# Stop Transmission via termux-services (ignore errors if not running)
+# Try runit down first (harmless if service doesn't exist)
 sv down transmission 2>/dev/null || true
-pkill -f "transmission-daemon" 2>/dev/null || true
 
-# Kill Flask processes
+# Kill Transmission, Flask, and Cloudflare processes
+pkill -f "transmission-daemon" 2>/dev/null || true
 pkill -f "flask run" 2>/dev/null || true
 pkill -f "python3 -m flask" 2>/dev/null || true
 pkill -f "start-dashboard.sh" 2>/dev/null || true
-
-# Kill Cloudflare tunnel
 pkill -f "cloudflared tunnel" 2>/dev/null || true
 pkill -f "cloudflared" 2>/dev/null || true
 
-# Best-effort port-based cleanup if lsof is available
+# Port-based cleanup if lsof is available
 if command -v lsof >/dev/null 2>&1; then
     for p in 5000 "$RPC_PORT"; do
         lsof -ti:"$p" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
     done
 fi
 
-# Give processes a moment to release their ports
 sleep 3
 
-# Verify ports are free (warn only, don't fail)
-for p in 5000 "$RPC_PORT"; do
-    if command -v lsof >/dev/null 2>&1 && lsof -ti:"$p" >/dev/null 2>&1; then
-        echo "WARNING: port $p is still in use. Attempting force-kill..."
-        lsof -ti:"$p" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
-        sleep 2
-    fi
-done
+# Remove stale Transmission lock file (otherwise daemon may refuse to start)
+rm -f "$CONFIG_DIR/transmission.lock" 2>/dev/null || true
 
 # ---------- 4. STORAGE PERMISSION ----------
 echo "=== [1/8] Requesting storage permission ==="
@@ -86,18 +77,18 @@ sleep 2
 # ---------- 5. CLEANUP APP DIR ----------
 echo "=== [2/8] Cleaning up old installation ==="
 rm -rf "$APP_DIR" 2>/dev/null || true
-rm -f "$HOME/cloudflared.log" "$HOME/dashboard.log" 2>/dev/null || true
+rm -f "$HOME/cloudflared.log" "$HOME/dashboard.log" "$HOME/transmission.log" 2>/dev/null || true
 mkdir -p "$DOWNLOAD_DIR"
 
 # ---------- 6. INSTALL DEPENDENCIES ----------
 echo "=== [3/8] Installing dependencies ==="
 pkg update -y
-pkg install -y transmission python python-pip sqlite curl termux-services cloudflared
+pkg install -y transmission python python-pip sqlite curl cloudflared
 
-# ✅ Termux-safe: do NOT run `pip install --upgrade pip`
+# Termux-safe: do NOT run `pip install --upgrade pip`
 pip install flask requests requests-toolbelt
 
-# ---------- 7. CONFIGURE TRANSMISSION ----------
+# ---------- 7. CONFIGURE AND START TRANSMISSION ----------
 echo "=== [4/8] Configuring Transmission ==="
 mkdir -p "$CONFIG_DIR"
 
@@ -120,6 +111,8 @@ cfg.update({
     "rpc-password": password,
     "rpc-whitelist-enabled": False,
     "rpc-whitelist": "0.0.0.0",
+    "rpc-host-whitelist-enabled": False,   # needed when accessed via tunnel
+    "rpc-host-whitelist": "",
     "rpc-enabled": True,
     "incomplete-dir-enabled": False,
     "umask": 0
@@ -129,10 +122,25 @@ with open(path, 'w') as f:
     json.dump(cfg, f, indent=2)
 PYEOF
 
-# Enable and start Transmission via termux-services
-sv-enable transmission 2>/dev/null || true
-sv up transmission 2>/dev/null || true
-sleep 2
+# Start transmission-daemon directly (NO runit service needed)
+nohup transmission-daemon -f --config-dir "$CONFIG_DIR" > "$HOME/transmission.log" 2>&1 &
+sleep 3
+
+# Verify daemon is up
+if ! pgrep -f "transmission-daemon" > /dev/null; then
+    echo "ERROR: transmission-daemon did not start. Check $HOME/transmission.log"
+    tail -20 "$HOME/transmission.log" 2>/dev/null || true
+    exit 1
+fi
+
+# Verify RPC responds (409 is the normal "no session id" response)
+HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
+    "http://127.0.0.1:${RPC_PORT}/transmission/rpc" 2>/dev/null || echo "000")
+if [ "$HTTP_CODE" = "409" ] || [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "200" ]; then
+    echo "✅ Transmission RPC is responding (HTTP $HTTP_CODE)"
+else
+    echo "WARNING: Transmission RPC returned HTTP $HTTP_CODE. Check $HOME/transmission.log"
+fi
 
 # ---------- 8. DEPLOY EMBEDDED FLASK APPLICATION ----------
 echo "=== [5/8] Deploying Flask dashboard ==="
@@ -805,8 +813,7 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
 PYEOF
 
-# Inject user-defined values into the embedded app.py
-# ✅ FIXED: Python booleans must be capitalized (True/False, not true/false)
+# Inject user-defined values into app.py  (boolean fix included)
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" "$RPC_PORT" "$MAX_GB" "$DELETE_AFTER_UPLOAD" <<'PYEOF'
 import sys
 app_path, dl_dir, rpc_port, max_gb, delete_after = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
@@ -818,7 +825,7 @@ content = content.replace('__DOWNLOAD_DIR__', dl_dir)
 content = content.replace('__RPC_PORT__', rpc_port)
 content = content.replace('__MAX_GB__', max_gb)
 
-# Convert bash "true"/"false" to Python True/False
+# Python booleans are capitalized
 delete_bool = "True" if delete_after.lower() == "true" else "False"
 content = content.replace('__DELETE_AFTER_UPLOAD__', delete_bool)
 
@@ -915,7 +922,6 @@ sleep 3
 
 if ! curl -s http://127.0.0.1:5000 > /dev/null; then
     echo "ERROR: Dashboard did not start. Check $HOME/dashboard.log"
-    echo "--- Last 20 lines of dashboard.log ---"
     tail -20 "$HOME/dashboard.log" 2>/dev/null || true
     exit 1
 fi
@@ -936,8 +942,8 @@ for i in $(seq 1 30); do
 done
 
 if [ -z "$TUNNEL_URL" ]; then
-    echo "WARNING: Cloudflare tunnel URL not found in log. Check $HOME/cloudflared.log"
-    echo "You can still access the dashboard locally at http://127.0.0.1:5000"
+    echo "WARNING: Cloudflare tunnel URL not found. Check $HOME/cloudflared.log"
+    echo "Local dashboard still available: http://127.0.0.1:5000"
 else
     echo ""
     echo "============================================================"
@@ -952,10 +958,10 @@ else
     echo "  User : user  / user123"
     echo "============================================================"
     echo ""
-    echo "The tunnel is temporary and will stop when this script ends."
-    echo "To restart manually:"
-    echo "  ~/start-dashboard.sh &"
-    echo "  cloudflared tunnel --url http://127.0.0.1:5000"
+    echo "Logs:"
+    echo "  $HOME/transmission.log"
+    echo "  $HOME/dashboard.log"
+    echo "  $HOME/cloudflared.log"
 fi
 
 echo "=== Setup finished ==="
