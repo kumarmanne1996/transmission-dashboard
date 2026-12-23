@@ -2,8 +2,8 @@
 set -e
 
 # ============================================================
-# SELF-CONTAINED TRANSMISSION DASHBOARD + CLOUDFLARE TUNNEL
-# FOR TERMUX  (no termux-services dependency; direct daemon start)
+# FINAL ONE-SHOT TERMUX SETUP
+# Transmission + Flask Dashboard + Cloudflare Quick Tunnel
 # ============================================================
 
 # ---------- 1. USER INPUT PROMPTS ----------
@@ -41,15 +41,10 @@ fi
 APP_DIR="$HOME/transmission-dashboard"
 CONFIG_DIR="$HOME/.config/transmission-daemon"
 CONFIG_FILE="$CONFIG_DIR/settings.json"
-RESUME_DIR="$CONFIG_DIR/resume"
 
-# ---------- 3. STOP EXISTING SERVICES (AUTO-CLEANUP) ----------
+# ---------- 3. STOP EXISTING SERVICES ----------
 echo "=== [0/8] Stopping any running services ==="
-
-# Try runit down first (harmless if service doesn't exist)
 sv down transmission 2>/dev/null || true
-
-# Kill Transmission, Flask, and Cloudflare processes
 pkill -f "transmission-daemon" 2>/dev/null || true
 pkill -f "flask run" 2>/dev/null || true
 pkill -f "python3 -m flask" 2>/dev/null || true
@@ -57,7 +52,6 @@ pkill -f "start-dashboard.sh" 2>/dev/null || true
 pkill -f "cloudflared tunnel" 2>/dev/null || true
 pkill -f "cloudflared" 2>/dev/null || true
 
-# Port-based cleanup if lsof is available
 if command -v lsof >/dev/null 2>&1; then
     for p in 5000 "$RPC_PORT"; do
         lsof -ti:"$p" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
@@ -65,8 +59,6 @@ if command -v lsof >/dev/null 2>&1; then
 fi
 
 sleep 3
-
-# Remove stale Transmission lock file (otherwise daemon may refuse to start)
 rm -f "$CONFIG_DIR/transmission.lock" 2>/dev/null || true
 
 # ---------- 4. STORAGE PERMISSION ----------
@@ -85,7 +77,7 @@ echo "=== [3/8] Installing dependencies ==="
 pkg update -y
 pkg install -y transmission python python-pip sqlite curl cloudflared
 
-# Termux-safe: do NOT run `pip install --upgrade pip`
+# Termux-safe: do NOT upgrade pip itself
 pip install flask requests requests-toolbelt
 
 # ---------- 7. CONFIGURE AND START TRANSMISSION ----------
@@ -111,7 +103,7 @@ cfg.update({
     "rpc-password": password,
     "rpc-whitelist-enabled": False,
     "rpc-whitelist": "0.0.0.0",
-    "rpc-host-whitelist-enabled": False,   # needed when accessed via tunnel
+    "rpc-host-whitelist-enabled": False,
     "rpc-host-whitelist": "",
     "rpc-enabled": True,
     "incomplete-dir-enabled": False,
@@ -122,18 +114,15 @@ with open(path, 'w') as f:
     json.dump(cfg, f, indent=2)
 PYEOF
 
-# Start transmission-daemon directly (NO runit service needed)
 nohup transmission-daemon -f --config-dir "$CONFIG_DIR" > "$HOME/transmission.log" 2>&1 &
 sleep 3
 
-# Verify daemon is up
 if ! pgrep -f "transmission-daemon" > /dev/null; then
     echo "ERROR: transmission-daemon did not start. Check $HOME/transmission.log"
     tail -20 "$HOME/transmission.log" 2>/dev/null || true
     exit 1
 fi
 
-# Verify RPC responds (409 is the normal "no session id" response)
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" \
     "http://127.0.0.1:${RPC_PORT}/transmission/rpc" 2>/dev/null || echo "000")
 if [ "$HTTP_CODE" = "409" ] || [ "$HTTP_CODE" = "401" ] || [ "$HTTP_CODE" = "200" ]; then
@@ -146,7 +135,7 @@ fi
 echo "=== [5/8] Deploying Flask dashboard ==="
 mkdir -p "$APP_DIR/templates"
 
-# >>> EMBEDDED app.py <<<
+# >>> EMBEDDED app.py (with robust RPC + all routes) <<<
 cat > "$APP_DIR/app.py" <<'PYEOF'
 import os
 import json
@@ -159,6 +148,7 @@ import urllib.error
 from pathlib import Path
 from datetime import datetime
 from functools import wraps
+import re
 
 import requests
 from requests_toolbelt import MultipartEncoder, MultipartEncoderMonitor
@@ -185,9 +175,84 @@ USERS = {
 
 upload_lock = threading.Lock()
 
-# ============================================================
-# Database
-# ============================================================
+# ---------- Robust Transmission RPC with session-ID caching ----------
+_transmission_session_id = None
+_transmission_session_lock = threading.Lock()
+
+def _get_session_id():
+    with _transmission_session_lock:
+        return _transmission_session_id
+
+def _set_session_id(sid):
+    global _transmission_session_id
+    with _transmission_session_lock:
+        _transmission_session_id = sid
+
+def transmission_request(method, arguments=None, _retry=True):
+    payload = {"method": method, "arguments": arguments or {}}
+    data = json.dumps(payload).encode()
+    req = urllib.request.Request(TRANSMISSION_RPC, data=data, method="POST")
+    req.add_header("Content-Type", "application/json")
+
+    sid = _get_session_id()
+    if sid:
+        req.add_header("X-Transmission-Session-Id", sid)
+
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            return json.loads(resp.read().decode())
+    except urllib.error.HTTPError as e:
+        if e.code == 409 and _retry:
+            new_sid = e.headers.get("X-Transmission-Session-Id")
+            if not new_sid:
+                body = e.read().decode(errors="ignore")
+                m = re.search(r'X-Transmission-Session-Id:\s*([A-Za-z0-9+/=]+)', body)
+                if m:
+                    new_sid = m.group(1)
+            if new_sid:
+                _set_session_id(new_sid)
+                return transmission_request(method, arguments, _retry=False)
+        raise
+
+def get_torrents():
+    try:
+        result = transmission_request("torrent-get", {
+            "fields": ["id", "name", "percentDone", "rateDownload", "totalSize", "status", "downloadDir", "files"]
+        })
+        return result.get("arguments", {}).get("torrents", [])
+    except Exception:
+        return []
+
+def add_torrent_to_transmission(magnet):
+    try:
+        result = transmission_request("torrent-add", {"filename": magnet})
+        args = result.get("arguments", {})
+        return args.get("torrent-added") or args.get("torrent-duplicate")
+    except Exception:
+        return None
+
+def remove_torrent_from_transmission(tid, delete_local=False):
+    try:
+        transmission_request("torrent-remove", {"ids": [tid], "delete-local-data": delete_local})
+        return True
+    except Exception:
+        return False
+
+def stop_torrent(tid):
+    try:
+        transmission_request("torrent-stop", {"ids": [tid]})
+        return True
+    except Exception:
+        return False
+
+def start_torrent(tid):
+    try:
+        transmission_request("torrent-start", {"ids": [tid]})
+        return True
+    except Exception:
+        return False
+
+# ---------- Database ----------
 def get_db():
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -229,9 +294,7 @@ def update_torrent(entry_id, **fields):
     conn.commit()
     conn.close()
 
-# ============================================================
-# Auth
-# ============================================================
+# ---------- Auth ----------
 def login_required(f):
     @wraps(f)
     def decorated(*args, **kwargs):
@@ -277,66 +340,7 @@ def logout():
     session.clear()
     return redirect(url_for("login"))
 
-# ============================================================
-# Transmission RPC
-# ============================================================
-def transmission_request(method, arguments=None):
-    payload = {"method": method, "arguments": arguments or {}}
-    data = json.dumps(payload).encode()
-    req = urllib.request.Request(TRANSMISSION_RPC, data=data, method="POST")
-    req.add_header("Content-Type", "application/json")
-    try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            return json.loads(resp.read().decode())
-    except urllib.error.HTTPError as e:
-        if e.code == 409:
-            sid = e.headers.get("X-Transmission-Session-Id", "")
-            req.add_header("X-Transmission-Session-Id", sid)
-            with urllib.request.urlopen(req, timeout=10) as resp2:
-                return json.loads(resp2.read().decode())
-        raise
-
-def get_torrents():
-    try:
-        result = transmission_request("torrent-get", {
-            "fields": ["id", "name", "percentDone", "rateDownload", "totalSize", "status", "downloadDir", "files"]
-        })
-        return result.get("arguments", {}).get("torrents", [])
-    except Exception:
-        return []
-
-def add_torrent_to_transmission(magnet):
-    try:
-        result = transmission_request("torrent-add", {"filename": magnet})
-        args = result.get("arguments", {})
-        return args.get("torrent-added") or args.get("torrent-duplicate")
-    except Exception:
-        return None
-
-def remove_torrent_from_transmission(tid, delete_local=False):
-    try:
-        transmission_request("torrent-remove", {"ids": [tid], "delete-local-data": delete_local})
-        return True
-    except Exception:
-        return False
-
-def stop_torrent(tid):
-    try:
-        transmission_request("torrent-stop", {"ids": [tid]})
-        return True
-    except Exception:
-        return False
-
-def start_torrent(tid):
-    try:
-        transmission_request("torrent-start", {"ids": [tid]})
-        return True
-    except Exception:
-        return False
-
-# ============================================================
-# File helpers
-# ============================================================
+# ---------- File helpers ----------
 def get_folder_size(path):
     total = 0
     if path.is_dir():
@@ -372,9 +376,7 @@ def find_video_files_for_torrent(tid):
     except Exception:
         return []
 
-# ============================================================
-# GoFile upload
-# ============================================================
+# ---------- GoFile upload ----------
 def upload_to_gofile(file_path, progress_callback=None):
     file_path = Path(file_path)
     file_size = file_path.stat().st_size
@@ -412,9 +414,7 @@ def upload_to_gofile(file_path, progress_callback=None):
             "link": link,
         }
 
-# ============================================================
-# Upload worker
-# ============================================================
+# ---------- Upload worker ----------
 def process_uploads():
     if not upload_lock.acquire(blocking=False):
         return
@@ -492,9 +492,7 @@ def upload_worker():
 
 threading.Thread(target=upload_worker, daemon=True).start()
 
-# ============================================================
-# Storage cap worker
-# ============================================================
+# ---------- Storage cap worker ----------
 def enforce_cap_once():
     if not DOWNLOAD_DIR.is_dir():
         return
@@ -562,9 +560,7 @@ def cap_worker():
 
 threading.Thread(target=cap_worker, daemon=True).start()
 
-# ============================================================
-# System info
-# ============================================================
+# ---------- System info ----------
 def get_battery_info():
     import glob
     for bat in sorted(glob.glob('/sys/class/power_supply/BAT*')):
@@ -617,9 +613,7 @@ def get_hyderabad_weather():
     except Exception:
         return {}
 
-# ============================================================
-# Routes
-# ============================================================
+# ---------- Routes ----------
 @app.route("/")
 @login_required
 def dashboard():
@@ -636,7 +630,7 @@ def api_items():
 @app.route("/api/add", methods=["POST"])
 @login_required
 def api_add():
-    data = request.get_json()
+    data = request.get_json() or {}
     magnet = data.get("magnet", "").strip()
     name = data.get("name", "Unnamed")
     if not magnet:
@@ -813,7 +807,7 @@ if __name__ == "__main__":
     app.run(host="0.0.0.0", port=5000)
 PYEOF
 
-# Inject user-defined values into app.py  (boolean fix included)
+# Inject user-defined values into app.py  (boolean fix)
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" "$RPC_PORT" "$MAX_GB" "$DELETE_AFTER_UPLOAD" <<'PYEOF'
 import sys
 app_path, dl_dir, rpc_port, max_gb, delete_after = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
@@ -825,7 +819,6 @@ content = content.replace('__DOWNLOAD_DIR__', dl_dir)
 content = content.replace('__RPC_PORT__', rpc_port)
 content = content.replace('__MAX_GB__', max_gb)
 
-# Python booleans are capitalized
 delete_bool = "True" if delete_after.lower() == "true" else "False"
 content = content.replace('__DELETE_AFTER_UPLOAD__', delete_bool)
 
@@ -857,8 +850,20 @@ HTML
 cat > "$APP_DIR/templates/dashboard.html" <<'HTML'
 <!DOCTYPE html>
 <html>
-<head><title>Transmission Dashboard</title>
-<style>body{font-family:sans-serif;margin:0;padding:0;background:#f0f2f5}.header{background:#007bff;color:#fff;padding:1rem;display:flex;justify-content:space-between;align-items:center}.container{padding:1rem}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:.5rem;border:1px solid #ddd;text-align:left}th{background:#f8f9fa}button{padding:.25rem .5rem;margin:.1rem;cursor:pointer}</style>
+<head>
+<title>Transmission Dashboard</title>
+<style>
+body{font-family:sans-serif;margin:0;padding:0;background:#f0f2f5}
+.header{background:#007bff;color:#fff;padding:1rem;display:flex;justify-content:space-between;align-items:center}
+.container{padding:1rem}
+table{width:100%;border-collapse:collapse;background:#fff}
+th,td{padding:.5rem;border:1px solid #ddd;text-align:left}
+th{background:#f8f9fa}
+button{padding:.25rem .5rem;margin:.1rem;cursor:pointer}
+.add-form{background:#fff;padding:1rem;margin-bottom:1rem;border-radius:8px;box-shadow:0 2px 5px rgba(0,0,0,.1)}
+.add-form input[type=text]{width:70%;padding:.5rem;border:1px solid #ccc;border-radius:4px}
+.add-form button{padding:.5rem 1rem;background:#28a745;color:#fff;border:none;border-radius:4px;cursor:pointer}
+</style>
 </head>
 <body>
 <div class="header">
@@ -866,12 +871,24 @@ cat > "$APP_DIR/templates/dashboard.html" <<'HTML'
 <span>Logged in as {{ user }} ({{ role }}) · <a href="/logout" style="color:#fff">Logout</a></span>
 </div>
 <div class="container">
+
+<!-- MAGNET LINK INPUT FORM -->
+<div class="add-form">
+<h2>Add Torrent</h2>
+<form id="addForm">
+<input type="text" id="magnetInput" placeholder="Paste magnet link here..." required>
+<button type="submit">Add</button>
+</form>
+<div id="addMessage" style="margin-top:.5rem;color:green;"></div>
+</div>
+
 <h2>Torrents</h2>
 <table id="torrents">
 <thead><tr><th>Name</th><th>Status</th><th>Progress</th><th>Actions</th></tr></thead>
 <tbody></tbody>
 </table>
 </div>
+
 <script>
 async function load() {
     try {
@@ -894,8 +911,47 @@ async function load() {
         });
     } catch (e) { console.error(e); }
 }
-async function pause(id) { await fetch(`/api/items/${id}/pause`, {method:'POST'}); load(); }
-async function resume(id) { await fetch(`/api/items/${id}/resume`, {method:'POST'}); load(); }
+
+async function pause(id) {
+    await fetch(`/api/items/${id}/pause`, {method:'POST'});
+    load();
+}
+async function resume(id) {
+    await fetch(`/api/items/${id}/resume`, {method:'POST'});
+    load();
+}
+
+document.getElementById('addForm').addEventListener('submit', async function(e) {
+    e.preventDefault();
+    const magnet = document.getElementById('magnetInput').value.trim();
+    const msgDiv = document.getElementById('addMessage');
+    if (!magnet) {
+        msgDiv.textContent = 'Please enter a magnet link.';
+        msgDiv.style.color = 'red';
+        return;
+    }
+    try {
+        const res = await fetch('/api/add', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({magnet: magnet})
+        });
+        const data = await res.json();
+        if (res.ok && data.success) {
+            msgDiv.textContent = 'Torrent added successfully!';
+            msgDiv.style.color = 'green';
+            document.getElementById('magnetInput').value = '';
+            load();
+        } else {
+            msgDiv.textContent = data.error || 'Failed to add torrent.';
+            msgDiv.style.color = 'red';
+        }
+    } catch (err) {
+        msgDiv.textContent = 'Network error.';
+        msgDiv.style.color = 'red';
+    }
+});
+
 load();
 setInterval(load, 5000);
 </script>
