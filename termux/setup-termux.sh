@@ -2,9 +2,10 @@
 set -e
 
 # ============================================================
-# FINAL ONE-SHOT TERMUX SETUP
+# FINAL TERMUX SETUP
 # Transmission + Flask Dashboard + Cloudflare Tunnel
-# Now with: video play, GoFile hyperlink, resubmit/re-upload, clear status
+# Includes: video play, GoFile hyperlink, resubmit-as-new-entry,
+#           clear status, cloudflared http2 + DNS fixes
 # ============================================================
 
 # ---------- 1. USER INPUT PROMPTS ----------
@@ -529,12 +530,10 @@ def api_items():
         tid = item.get("transmission_id")
         live = live_map.get(tid) if tid else None
 
-        # Sync name from live data if generic
         if live and live.get("name") and item.get("name") in (None, "", "Unnamed"):
             item["name"] = live["name"]
             db_updates.append((item["id"], {"name": live["name"]}))
 
-        # Defaults
         item["download_progress"] = 0.0
         item["download_status"] = "not_added"
         item["download_status_code"] = -1
@@ -565,7 +564,6 @@ def api_items():
             item["can_pause"] = sc in (3, 4)
             item["can_resume"] = sc == 0
 
-            # Auto-detect file_path if download complete and not set
             if not item.get("file_path") and not item.get("file_deleted") and pct >= 1.0:
                 ddir = Path(live.get("downloadDir", str(DOWNLOAD_DIR)))
                 for f in live.get("files", []):
@@ -583,14 +581,12 @@ def api_items():
         else:
             item["download_status"] = "not_found"
 
-        # Check if local file actually exists on disk
         if item.get("file_path") and not item.get("file_deleted"):
             full = DOWNLOAD_DIR / item["file_path"]
             item["has_local_file"] = full.is_file()
 
         items.append(item)
 
-    # Persist any auto-updates
     if db_updates:
         for eid, fields in db_updates:
             cols = ", ".join(f"{k}=?" for k in fields)
@@ -694,31 +690,50 @@ def api_delete_entry(entry_id):
 @app.route("/api/items/<int:entry_id>/resubmit", methods=["POST"])
 @login_required
 def api_resubmit(entry_id):
-    """Re-download from magnet (for removed/deleted/not_found torrents)."""
-    conn = get_db(); row = conn.execute("SELECT * FROM torrents WHERE id=?", (entry_id,)).fetchone(); conn.close()
-    if not row: return jsonify({"error":"Not found"}), 404
-    if row["transmission_id"]:
-        remove_torrent_from_transmission(row["transmission_id"], delete_local=False)
-    t = add_torrent_to_transmission(row["magnet"])
-    new_tid = t.get("id") if t else None
-    new_name = (t.get("name") if t else None) or row["name"] or "Unnamed"
+    """
+    Create a NEW entry for the same magnet, preserving the old entry
+    (and its old GoFile URL). The new entry is added to Transmission
+    and the normal upload worker will generate a fresh GoFile link.
+    """
     conn = get_db()
-    conn.execute(
-        "UPDATE torrents SET transmission_id=?, name=?, upload_status='not_started', "
-        "upload_progress=0, gofile_url=NULL, upload_error=NULL, file_deleted=0, "
-        "torrent_removed=0, file_path=NULL WHERE id=?",
-        (new_tid, new_name, entry_id)
-    )
-    conn.commit(); conn.close()
-    return jsonify({"success": True})
+    row = conn.execute("SELECT * FROM torrents WHERE id=?", (entry_id,)).fetchone()
+    if not row:
+        conn.close()
+        return jsonify({"error": "Not found"}), 404
+
+    magnet = row["magnet"]
+    base_name = row["name"] or extract_magnet_name(magnet) or "Unnamed"
+
+    # Add to Transmission — may return existing torrent if still present
+    t = add_torrent_to_transmission(magnet)
+    tid = t.get("id") if t else None
+    new_name = (t.get("name") if t else None) or base_name
+
+    new_key = str(uuid.uuid4())[:8]
+    try:
+        conn.execute(
+            "INSERT INTO torrents (unique_key, magnet, name, added_at, transmission_id, added_by) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (new_key, magnet, new_name, datetime.now().isoformat(), tid,
+             session.get("username", "user"))
+        )
+        conn.commit()
+        new_id = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+    except sqlite3.IntegrityError:
+        conn.close()
+        return jsonify({"error": "Could not create duplicate entry"}), 400
+    conn.close()
+
+    return jsonify({"success": True, "new_entry_id": new_id, "name": new_name,
+                    "transmission_id": tid})
 
 @app.route("/api/items/<int:entry_id>/reupload", methods=["POST"])
 @login_required
 def api_reupload(entry_id):
-    """Regenerate GoFile link from existing local file (no re-download)."""
+    """Regenerate GoFile link from existing local file (same entry)."""
     conn = get_db(); row = conn.execute("SELECT * FROM torrents WHERE id=?", (entry_id,)).fetchone(); conn.close()
     if not row: return jsonify({"error":"Not found"}), 404
-    if row["file_deleted"]: return jsonify({"error":"File was deleted — use Resubmit instead"}), 400
+    if row["file_deleted"]: return jsonify({"error":"File was deleted — use Resubmit (new entry) instead"}), 400
     if not row["file_path"]: return jsonify({"error":"No local file available"}), 400
     if not (DOWNLOAD_DIR / row["file_path"]).is_file():
         return jsonify({"error":"Local file missing on disk"}), 400
@@ -964,32 +979,26 @@ function btn(label, onclick, cls) {
 function actionsCell(item) {
     const actions = [];
 
-    // Play / Save (if local file exists)
     if (item.has_local_file) {
         actions.push(btn('▶ Play', 'doPlay(' + item.id + ')', 'play'));
         actions.push(btn('⬇ Save', 'doDownload(' + item.id + ')'));
     }
 
-    // Pause / Resume (based on Transmission status)
     if (item.can_pause) actions.push(btn('Pause', 'doPause(' + item.id + ')'));
     if (item.can_resume) actions.push(btn('Resume', 'doResume(' + item.id + ')', 'primary'));
 
-    // Resubmit (re-download)
-    if (['removed','deleted','not_found'].includes(item.download_status)) {
-        actions.push(btn('Resubmit', 'doResubmit(' + item.id + ')', 'primary'));
-    }
+    // Resubmit creates a NEW entry for the same magnet (old entry + old URL preserved)
+    actions.push(btn('Resubmit (new entry)', 'doResubmit(' + item.id + ')', 'primary'));
 
-    // Re-upload (regenerate GoFile link, no re-download)
+    // Re-upload regenerates the GoFile link for the SAME entry
     if (UPLOAD_ENABLED && item.has_local_file && ['completed','failed'].includes(item.upload_status)) {
         const label = item.upload_status === 'completed' ? 'New link' : 'Retry upload';
         actions.push(btn(label, 'doReupload(' + item.id + ')', 'primary'));
     }
 
-    // Remove (admin only, torrent still present)
     if (IS_ADMIN && !item.torrent_removed && !item.file_deleted) {
         actions.push(btn('Remove', 'doRemove(' + item.id + ')', 'danger'));
     }
-    // Delete (admin only, always)
     if (IS_ADMIN) {
         actions.push(btn('Delete', 'doDeleteEntry(' + item.id + ')', 'danger'));
     }
@@ -1033,7 +1042,6 @@ async function load() {
     } catch (e) { console.error(e); }
 }
 
-// Actions
 function doPlay(id) { window.open('/stream/' + id, '_blank'); }
 function doDownload(id) { window.location.href = '/download/' + id; }
 async function doPause(id) { await fetch('/api/items/' + id + '/pause', {method:'POST'}); load(); }
@@ -1047,18 +1055,20 @@ async function doDeleteEntry(id) {
     await fetch('/api/items/' + id + '/delete-entry', {method:'POST'}); load();
 }
 async function doResubmit(id) {
-    if (!confirm('Resubmit — re-download the magnet from scratch?')) return;
-    await fetch('/api/items/' + id + '/resubmit', {method:'POST'}); load();
+    if (!confirm('Resubmit will create a NEW entry for this magnet (old entry and its GoFile link are kept). Continue?')) return;
+    const res = await fetch('/api/items/' + id + '/resubmit', {method:'POST'});
+    const data = await res.json();
+    if (!res.ok) { alert(data.error || 'Failed'); return; }
+    load();
 }
 async function doReupload(id) {
-    if (!confirm('Re-upload the local file to get a fresh GoFile link?')) return;
+    if (!confirm('Re-upload the local file to get a fresh GoFile link for THIS entry?')) return;
     const res = await fetch('/api/items/' + id + '/reupload', {method:'POST'});
     const data = await res.json();
     if (!res.ok) { alert(data.error || 'Failed'); return; }
     load();
 }
 
-// Add torrent form
 document.getElementById('addForm').addEventListener('submit', async function(e) {
     e.preventDefault();
     const magnet = document.getElementById('magnetInput').value.trim();
@@ -1115,13 +1125,30 @@ if ! curl -s http://127.0.0.1:5000 > /dev/null; then
 fi
 echo "✅ Dashboard running at http://127.0.0.1:5000"
 
-# ---------- 12. CLOUDFLARE TUNNEL ----------
+# ---------- 12. CLOUDFLARE TUNNEL (with DNS + http2 fixes) ----------
 echo "=== [8/8] Starting Cloudflare Quick Tunnel ==="
-nohup cloudflared tunnel --url http://127.0.0.1:5000 > "$HOME/cloudflared.log" 2>&1 &
+
+# Fix 1: ensure Termux has a working resolv.conf for cloudflared's Go resolver
+mkdir -p "$PREFIX/etc"
+if [ ! -s "$PREFIX/etc/resolv.conf" ]; then
+    printf "nameserver 1.1.1.1\nnameserver 8.8.8.8\n" > "$PREFIX/etc/resolv.conf"
+    echo "✅ Created $PREFIX/etc/resolv.conf"
+fi
+
+# Fix 2: force http2 to avoid QUIC/UDP issues on mobile networks
+nohup cloudflared tunnel --url http://127.0.0.1:5000 --protocol http2 > "$HOME/cloudflared.log" 2>&1 &
+
+# Fix 3: smarter URL detection (60s, detects quick-Tunnel failure)
+echo "Waiting for Cloudflare tunnel URL (up to 60s)…"
 TUNNEL_URL=""
-for i in $(seq 1 30); do
+for i in $(seq 1 60); do
     if grep -q "trycloudflare.com" "$HOME/cloudflared.log" 2>/dev/null; then
         TUNNEL_URL=$(grep -oE 'https://[a-zA-Z0-9.-]+\.trycloudflare\.com' "$HOME/cloudflared.log" | head -1)
+        break
+    fi
+    if grep -q "failed to request quick Tunnel" "$HOME/cloudflared.log" 2>/dev/null; then
+        echo "❌ cloudflared could not request a quick tunnel. Last log lines:"
+        tail -10 "$HOME/cloudflared.log"
         break
     fi
     sleep 1
@@ -1133,7 +1160,12 @@ echo "✅ SETUP COMPLETE"
 echo "============================================================"
 echo "Transmission RPC : http://127.0.0.1:$RPC_PORT"
 echo "Local dashboard  : http://127.0.0.1:5000"
-[ -n "$TUNNEL_URL" ] && echo "Public dashboard : $TUNNEL_URL" || echo "Public dashboard : (not detected — check $HOME/cloudflared.log)"
+if [ -n "$TUNNEL_URL" ]; then
+    echo "Public dashboard : $TUNNEL_URL"
+else
+    echo "Public dashboard : (not detected — tail $HOME/cloudflared.log)"
+    tail -20 "$HOME/cloudflared.log" 2>/dev/null || true
+fi
 echo ""
 echo "Login: admin/admin123 · user/user123"
 echo "Upload enabled  : $UPLOAD_ENABLED"
