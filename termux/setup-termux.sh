@@ -3,7 +3,7 @@ set -e
 
 # ============================================================
 # SELF-CONTAINED TRANSMISSION DASHBOARD + CLOUDFLARE TUNNEL
-# FOR TERMUX (pip self-upgrade removed — Termux-safe)
+# FOR TERMUX (with auto-cleanup + boolean fix)
 # ============================================================
 
 # ---------- 1. USER INPUT PROMPTS ----------
@@ -43,28 +43,62 @@ CONFIG_DIR="$HOME/.config/transmission-daemon"
 CONFIG_FILE="$CONFIG_DIR/settings.json"
 RESUME_DIR="$CONFIG_DIR/resume"
 
-# ---------- 3. STORAGE PERMISSION ----------
-echo "=== [0/7] Requesting storage permission ==="
+# ---------- 3. STOP EXISTING SERVICES (AUTO-CLEANUP) ----------
+echo "=== [0/8] Stopping any running services ==="
+
+# Stop Transmission via termux-services (ignore errors if not running)
+sv down transmission 2>/dev/null || true
+pkill -f "transmission-daemon" 2>/dev/null || true
+
+# Kill Flask processes
+pkill -f "flask run" 2>/dev/null || true
+pkill -f "python3 -m flask" 2>/dev/null || true
+pkill -f "start-dashboard.sh" 2>/dev/null || true
+
+# Kill Cloudflare tunnel
+pkill -f "cloudflared tunnel" 2>/dev/null || true
+pkill -f "cloudflared" 2>/dev/null || true
+
+# Best-effort port-based cleanup if lsof is available
+if command -v lsof >/dev/null 2>&1; then
+    for p in 5000 "$RPC_PORT"; do
+        lsof -ti:"$p" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
+    done
+fi
+
+# Give processes a moment to release their ports
+sleep 3
+
+# Verify ports are free (warn only, don't fail)
+for p in 5000 "$RPC_PORT"; do
+    if command -v lsof >/dev/null 2>&1 && lsof -ti:"$p" >/dev/null 2>&1; then
+        echo "WARNING: port $p is still in use. Attempting force-kill..."
+        lsof -ti:"$p" 2>/dev/null | xargs -r kill -9 2>/dev/null || true
+        sleep 2
+    fi
+done
+
+# ---------- 4. STORAGE PERMISSION ----------
+echo "=== [1/8] Requesting storage permission ==="
 termux-setup-storage || true
 sleep 2
 
-# ---------- 4. CLEANUP ----------
-echo "=== [1/7] Cleaning up ==="
+# ---------- 5. CLEANUP APP DIR ----------
+echo "=== [2/8] Cleaning up old installation ==="
 rm -rf "$APP_DIR" 2>/dev/null || true
-rm -f /tmp/cloudflared.log 2>/dev/null || true
+rm -f "$HOME/cloudflared.log" "$HOME/dashboard.log" 2>/dev/null || true
 mkdir -p "$DOWNLOAD_DIR"
 
-# ---------- 5. INSTALL DEPENDENCIES ----------
-echo "=== [2/7] Installing dependencies ==="
+# ---------- 6. INSTALL DEPENDENCIES ----------
+echo "=== [3/8] Installing dependencies ==="
 pkg update -y
 pkg install -y transmission python python-pip sqlite curl termux-services cloudflared
 
 # ✅ Termux-safe: do NOT run `pip install --upgrade pip`
-# pip is maintained by pkg. Install only the packages we need.
 pip install flask requests requests-toolbelt
 
-# ---------- 6. CONFIGURE TRANSMISSION ----------
-echo "=== [3/7] Configuring Transmission ==="
+# ---------- 7. CONFIGURE TRANSMISSION ----------
+echo "=== [4/8] Configuring Transmission ==="
 mkdir -p "$CONFIG_DIR"
 
 python3 - "$CONFIG_FILE" "$DOWNLOAD_DIR" "$RPC_PORT" "$AUTH_REQUIRED" "$RPC_USER" "$RPC_PASS" <<'PYEOF'
@@ -100,11 +134,11 @@ sv-enable transmission 2>/dev/null || true
 sv up transmission 2>/dev/null || true
 sleep 2
 
-# ---------- 7. DEPLOY EMBEDDED FLASK APPLICATION ----------
-echo "=== [4/7] Deploying Flask dashboard ==="
+# ---------- 8. DEPLOY EMBEDDED FLASK APPLICATION ----------
+echo "=== [5/8] Deploying Flask dashboard ==="
 mkdir -p "$APP_DIR/templates"
 
-# >>> EMBEDDED app.py (unchanged, fully functional) <<<
+# >>> EMBEDDED app.py <<<
 cat > "$APP_DIR/app.py" <<'PYEOF'
 import os
 import json
@@ -481,7 +515,7 @@ def enforce_cap_once():
     if total <= cap:
         return
 
-    files.sort(key=lambda x: x[0])  # oldest first
+    files.sort(key=lambda x: x[0])
     for mtime, size, full, rel in files:
         if total <= cap:
             break
@@ -521,7 +555,7 @@ def cap_worker():
 threading.Thread(target=cap_worker, daemon=True).start()
 
 # ============================================================
-# System info (battery, storage, weather)
+# System info
 # ============================================================
 def get_battery_info():
     import glob
@@ -772,6 +806,7 @@ if __name__ == "__main__":
 PYEOF
 
 # Inject user-defined values into the embedded app.py
+# ✅ FIXED: Python booleans must be capitalized (True/False, not true/false)
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" "$RPC_PORT" "$MAX_GB" "$DELETE_AFTER_UPLOAD" <<'PYEOF'
 import sys
 app_path, dl_dir, rpc_port, max_gb, delete_after = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
@@ -782,13 +817,18 @@ with open(app_path, 'r') as f:
 content = content.replace('__DOWNLOAD_DIR__', dl_dir)
 content = content.replace('__RPC_PORT__', rpc_port)
 content = content.replace('__MAX_GB__', max_gb)
-content = content.replace('__DELETE_AFTER_UPLOAD__', delete_after.lower())
+
+# Convert bash "true"/"false" to Python True/False
+delete_bool = "True" if delete_after.lower() == "true" else "False"
+content = content.replace('__DELETE_AFTER_UPLOAD__', delete_bool)
 
 with open(app_path, 'w') as f:
     f.write(content)
+
+print(f"app.py patched: DELETE_AFTER_UPLOAD = {delete_bool}")
 PYEOF
 
-# ---------- 8. EMBEDDED TEMPLATES ----------
+# ---------- 9. EMBEDDED TEMPLATES ----------
 cat > "$APP_DIR/templates/login.html" <<'HTML'
 <!DOCTYPE html>
 <html>
@@ -811,7 +851,7 @@ cat > "$APP_DIR/templates/dashboard.html" <<'HTML'
 <!DOCTYPE html>
 <html>
 <head><title>Transmission Dashboard</title>
-<style>body{font-family:sans-serif;margin:0;padding:0;background:#f0f2f5}.header{background:#007bff;color:#fff;padding:1rem;display:flex;justify-content:space-between}.container{padding:1rem}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:.5rem;border:1px solid #ddd;text-align:left}th{background:#f8f9fa}</style>
+<style>body{font-family:sans-serif;margin:0;padding:0;background:#f0f2f5}.header{background:#007bff;color:#fff;padding:1rem;display:flex;justify-content:space-between;align-items:center}.container{padding:1rem}table{width:100%;border-collapse:collapse;background:#fff}th,td{padding:.5rem;border:1px solid #ddd;text-align:left}th{background:#f8f9fa}button{padding:.25rem .5rem;margin:.1rem;cursor:pointer}</style>
 </head>
 <body>
 <div class="header">
@@ -827,23 +867,25 @@ cat > "$APP_DIR/templates/dashboard.html" <<'HTML'
 </div>
 <script>
 async function load() {
-    const res = await fetch('/api/items');
-    const data = await res.json();
-    const tbody = document.querySelector('#torrents tbody');
-    tbody.innerHTML = '';
-    data.forEach(item => {
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-            <td>${item.name || 'N/A'}</td>
-            <td>${item.upload_status || 'N/A'}</td>
-            <td>${item.upload_progress || 0}%</td>
-            <td>
-                <button onclick="pause(${item.id})">Pause</button>
-                <button onclick="resume(${item.id})">Resume</button>
-            </td>
-        `;
-        tbody.appendChild(tr);
-    });
+    try {
+        const res = await fetch('/api/items');
+        const data = await res.json();
+        const tbody = document.querySelector('#torrents tbody');
+        tbody.innerHTML = '';
+        data.forEach(item => {
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td>${item.name || 'N/A'}</td>
+                <td>${item.upload_status || 'N/A'}</td>
+                <td>${item.upload_progress || 0}%</td>
+                <td>
+                    <button onclick="pause(${item.id})">Pause</button>
+                    <button onclick="resume(${item.id})">Resume</button>
+                </td>
+            `;
+            tbody.appendChild(tr);
+        });
+    } catch (e) { console.error(e); }
 }
 async function pause(id) { await fetch(`/api/items/${id}/pause`, {method:'POST'}); load(); }
 async function resume(id) { await fetch(`/api/items/${id}/resume`, {method:'POST'}); load(); }
@@ -854,9 +896,9 @@ setInterval(load, 5000);
 </html>
 HTML
 
-echo "=== [5/7] Templates deployed ==="
+echo "=== [6/8] Templates deployed ==="
 
-# ---------- 9. CREATE START SCRIPT ----------
+# ---------- 10. CREATE START SCRIPT ----------
 cat > "$HOME/start-dashboard.sh" <<EOF
 #!/data/data/com.termux/files/usr/bin/bash
 cd "$APP_DIR"
@@ -866,20 +908,21 @@ python3 -m flask run --host=0.0.0.0 --port=5000
 EOF
 chmod +x "$HOME/start-dashboard.sh"
 
-# ---------- 10. START FLASK DASHBOARD ----------
-echo "=== [6/7] Starting Flask dashboard ==="
-pkill -f "flask run" 2>/dev/null || true
+# ---------- 11. START FLASK DASHBOARD ----------
+echo "=== [7/8] Starting Flask dashboard ==="
 nohup "$HOME/start-dashboard.sh" > "$HOME/dashboard.log" 2>&1 &
 sleep 3
 
 if ! curl -s http://127.0.0.1:5000 > /dev/null; then
     echo "ERROR: Dashboard did not start. Check $HOME/dashboard.log"
+    echo "--- Last 20 lines of dashboard.log ---"
+    tail -20 "$HOME/dashboard.log" 2>/dev/null || true
     exit 1
 fi
-echo "Dashboard is running on http://127.0.0.1:5000"
+echo "✅ Dashboard is running on http://127.0.0.1:5000"
 
-# ---------- 11. START CLOUDFLARE QUICK TUNNEL ----------
-echo "=== [7/7] Starting Cloudflare Quick Tunnel ==="
+# ---------- 12. START CLOUDFLARE QUICK TUNNEL ----------
+echo "=== [8/8] Starting Cloudflare Quick Tunnel ==="
 nohup cloudflared tunnel --url http://127.0.0.1:5000 > "$HOME/cloudflared.log" 2>&1 &
 
 echo "Waiting for Cloudflare tunnel URL..."
@@ -910,9 +953,9 @@ else
     echo "============================================================"
     echo ""
     echo "The tunnel is temporary and will stop when this script ends."
-    echo "To keep it running, leave this Termux session open, or run:"
+    echo "To restart manually:"
+    echo "  ~/start-dashboard.sh &"
     echo "  cloudflared tunnel --url http://127.0.0.1:5000"
-    echo "in a separate session."
 fi
 
 echo "=== Setup finished ==="
