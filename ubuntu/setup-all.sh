@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-# Transmission Dashboard — Ubuntu (final)
+# Transmission Dashboard — Ubuntu (complete / fixed)
 # Usage:
 #   sudo bash setup-all.sh
 #   sudo TARGET_USER=ubuntu bash setup-all.sh
@@ -112,7 +112,6 @@ import json, sys
 path, dl, qsz = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cfg = json.load(open(path))
 cfg.update({
-    # RPC locked down: localhost only, whitelist enforced
     "rpc-enabled": True,
     "rpc-port": 9091,
     "rpc-bind-address": "127.0.0.1",
@@ -129,8 +128,11 @@ cfg.update({
     "download-queue-size": qsz,
     "seed-queue-enabled": True,
     "seed-queue-size": qsz,
+    # Stop seeding immediately; auto-remove worker handles removal
     "seedRatioLimited": True,
     "seedRatioLimit": 0,
+    "idle-seeding-limit": 1,
+    "idle-seeding-limit-enabled": True,
 })
 json.dump(cfg, open(path, "w"), indent=2)
 EOF
@@ -168,7 +170,7 @@ cat > "$APP_DIR/app.py" <<'PYEOF'
 import os, json, uuid, sqlite3, time, threading, subprocess, mimetypes, logging
 import urllib.request, urllib.error, urllib.parse
 from pathlib import Path
-from datetime import datetime, timedelta
+from datetime import datetime
 from functools import wraps
 from logging.handlers import TimedRotatingFileHandler
 
@@ -392,23 +394,22 @@ def find_file_by_name(name):
         if pn == lname or pn.rsplit(".",1)[0] == base: return p
     return None
 
-# ---------------- GoFile upload (tracks live speed) ----------------
+# ---------------- GoFile upload (accurate speed) ----------------
 def upload_gofile(path: Path, on_progress=None):
-    last_bytes, last_time, last_pct = 0, time.time(), -1
+    last_bytes, last_time = 0, time.time()
     with open(path, "rb") as fh:
         enc = MultipartEncoder(fields={"file": (path.name, fh, "application/octet-stream")})
         def cb(mon):
-            nonlocal last_bytes, last_time, last_pct
+            nonlocal last_bytes, last_time
             now = time.time()
-            if mon.len:
-                pct = min(99, int(mon.bytes_read / mon.len * 100))
-                dt = now - last_time
-                speed = int((mon.bytes_read - last_bytes) / dt) if dt >= 0.5 else None
-                if speed is not None:
-                    last_bytes, last_time = mon.bytes_read, now
-                if pct != last_pct or speed is not None:
-                    last_pct = pct
-                    if on_progress: on_progress(pct, speed)
+            pct = min(99, int(mon.bytes_read / mon.len * 100)) if mon.len else 0
+            dt = now - last_time
+            speed = None
+            if dt >= 0.4:
+                speed = int((mon.bytes_read - last_bytes) / dt)
+                last_bytes, last_time = mon.bytes_read, now
+            if on_progress:
+                on_progress(pct, speed)
         monitor = MultipartEncoderMonitor(enc, cb)
         r = requests.post(GOFILE_API, data=monitor,
                           headers={"Content-Type": monitor.content_type},
@@ -422,7 +423,7 @@ def upload_gofile(path: Path, on_progress=None):
         if not link: raise RuntimeError("No URL returned")
         return {"link": link, "name": fd.get("fileName") or path.name}
 
-# ---------------- Worker: auto-remove completed / oversized ----------------
+# ---------------- Worker: auto-remove at 100% (no seeding) ----------------
 def auto_remove_worker():
     while True:
         try:
@@ -441,16 +442,15 @@ def auto_remove_worker():
                     st   = t.get("status", 0)
 
                     if size > MAX_TORRENT_SIZE_GB * 1024**3:
-                        log(f"Reject oversized torrent: {r['name']} "
-                            f"({size/1024**3:.1f}GB > {MAX_TORRENT_SIZE_GB}GB)", "warning")
+                        log(f"Reject oversized: {r['name']} ({size/1024**3:.1f}GB)", "warning")
                         tx_remove(r["transmission_id"], delete_local=True)
                         upd(r["id"], transmission_id=None, torrent_removed=1,
                             file_deleted=1, upload_status="failed",
                             upload_error=f"Too large ({size/1024**3:.1f}GB)")
                         continue
 
-                    # Completed → remove torrent (keep file)
-                    if pct >= 1.0 and st in (0, 5, 6):
+                    # Remove as soon as download is complete, regardless of seeding state
+                    if pct >= 0.999 and st != 4:
                         v = find_video_in_torrent(t)
                         if v:
                             try: rel = str(v.relative_to(DOWNLOAD_DIR))
@@ -464,7 +464,7 @@ def auto_remove_worker():
                         log(f"Auto-removed completed torrent: {r['name']}")
         except Exception as e:
             log(f"auto_remove_worker: {e}", "error")
-        time.sleep(5)
+        time.sleep(3)
 
 threading.Thread(target=auto_remove_worker, daemon=True).start()
 
@@ -497,24 +497,23 @@ def upload_worker():
                 log(f"Upload start: {row['name']}")
 
                 def cb(pct, speed):
-                    upd(row["id"], upload_progress=pct,
-                        upload_speed=speed if speed is not None else 0)
+                    fields = {"upload_progress": pct}
+                    if speed is not None:
+                        fields["upload_speed"] = speed
+                    upd(row["id"], **fields)
 
                 try:
                     res = upload_gofile(fp, on_progress=cb)
-                    # Guard against cancel that happened during upload
                     current = get_row(row["id"])
                     if current and current["upload_status"] == "cancelled":
-                        log(f"Upload finished but entry was cancelled: {row['name']}", "warning")
+                        log(f"Upload finished but entry cancelled: {row['name']}", "warning")
                     else:
                         upd(row["id"], upload_status="completed",
                             upload_progress=100, upload_speed=0, gofile_url=res["link"])
                         log(f"Upload complete: {row['name']} → {res['link']}")
                 except Exception as e:
                     current = get_row(row["id"])
-                    if current and current["upload_status"] == "cancelled":
-                        pass
-                    else:
+                    if not (current and current["upload_status"] == "cancelled"):
                         upd(row["id"], upload_status="failed",
                             upload_error=str(e)[:500], upload_progress=0, upload_speed=0)
                         log(f"Upload failed: {row['name']} — {e}", "error")
@@ -526,7 +525,7 @@ def upload_worker():
 
 threading.Thread(target=upload_worker, daemon=True).start()
 
-# ---------------- Worker: 50 GB cap cleanup ----------------
+# ---------------- Worker: 50 GB cap ----------------
 def cap_worker():
     cap = MAX_DOWNLOAD_SIZE_GB * 1024**3
     while True:
@@ -562,14 +561,14 @@ def cap_worker():
                                          file_path=NULL, size_bytes=0
                                          WHERE file_path=?""", (rel,))
                             c.commit(); c.close()
-                            log(f"Cap cleanup: {rel} ({size/1024**2:.1f}MB)")
+                            log(f"Cap cleanup: {rel}")
         except Exception as e:
             log(f"cap_worker: {e}", "error")
         time.sleep(60)
 
 threading.Thread(target=cap_worker, daemon=True).start()
 
-# ---------------- Worker: log cleanup (keep 7 days) ----------------
+# ---------------- Worker: log cleanup (7 days) ----------------
 def log_cleanup_worker():
     while True:
         try:
@@ -605,7 +604,6 @@ def get_metadata():
             if t.get("status") in (3,4,6): meta["active"] += 1
     except Exception: pass
 
-    # Add live gofile upload speed
     try:
         c = db()
         gs = c.execute("SELECT COALESCE(SUM(upload_speed),0) FROM torrents "
@@ -614,7 +612,6 @@ def get_metadata():
         meta["upload_speed"] += int(gs or 0)
     except Exception: pass
 
-    # RAM (no CPU/battery)
     try:
         import psutil
         m = psutil.virtual_memory()
@@ -697,7 +694,6 @@ def api_items():
         if fp and not it.get("file_deleted"):
             it["has_local_file"] = (DOWNLOAD_DIR / fp).is_file()
 
-        # Effective upload rate: gofile upload speed OR torrent upload speed
         gofile_speed = int(it.get("upload_speed", 0) or 0)
         it["effective_upload_rate"] = max(it["upload_rate"], gofile_speed)
         items.append(it)
@@ -789,7 +785,6 @@ def api_resubmit(eid):
     magnet = r["magnet"]
     name   = r["name"] or magnet_name(magnet) or "Unnamed"
 
-    # Look for existing file first
     existing = None
     if r["file_path"]:
         cand = DOWNLOAD_DIR / r["file_path"]
@@ -886,7 +881,7 @@ def api_logs():
     return jsonify({"logs": out[-lines:]})
 
 # ---------------- Video streaming ----------------
-def _mime_default(p: Path):
+def guess_mime(p: Path):
     ext = p.suffix.lower()
     return {
         ".mp4": "video/mp4",
@@ -895,7 +890,7 @@ def _mime_default(p: Path):
         ".mkv": "video/x-matroska",
     }.get(ext, mimetypes.guess_type(str(p))[0] or "application/octet-stream")
 
-def _stream_range(p: Path, mime: str, download: bool = False):
+def stream_range(p: Path, mime: str):
     size = p.stat().st_size
     rng = request.headers.get("Range")
     start, end, status = 0, size - 1, 200
@@ -917,12 +912,11 @@ def _stream_range(p: Path, mime: str, download: bool = False):
                 buf = f.read(min(chunk, rem))
                 if not buf: break
                 rem -= len(buf); yield buf
-    cd = "attachment" if download else "inline"
     headers = {
         "Content-Type": mime,
         "Accept-Ranges": "bytes",
         "Content-Length": str(length),
-        "Content-Disposition": f'{cd}; filename="{p.name}"',
+        "Content-Disposition": f'inline; filename="{p.name}"',
         "Cache-Control": "no-store",
     }
     if status == 206:
@@ -937,14 +931,10 @@ def stream_video(eid):
     full = DOWNLOAD_DIR / r["file_path"]
     if not full.is_file(): abort(404)
 
-    mime = _mime_default(full)
-    override = request.args.get("mime")
-    if override and override.startswith("video/"):
-        mime = override
-
+    mime = request.args.get("mime") or guess_mime(full)
     if request.args.get("mode") == "basic":
         return send_file(str(full), mimetype=mime, conditional=True)
-    return _stream_range(full, mime)
+    return stream_range(full, mime)
 
 @app.route("/download/<int:eid>")
 @login_required
@@ -956,15 +946,21 @@ def download_video(eid):
     return send_file(str(full), as_attachment=True, download_name=full.name)
 
 if __name__ == "__main__":
-    # IMPORTANT: bind to localhost only — Cloudflare tunnel reaches it
+    # localhost only — Cloudflare tunnel reaches it
     app.run(host="127.0.0.1", port=5000, debug=False)
 PYEOF
 
+# ---- Safe placeholder replacement (fixes truncation bug) ----
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" <<'PYEOF'
 import sys
 p, d = sys.argv[1], sys.argv[2]
-open(p,"w").write(open(p).read().replace("__DOWNLOAD_DIR__", d))
+with open(p) as f:
+    content = f.read()
+with open(p, "w") as f:
+    f.write(content.replace("__DOWNLOAD_DIR__", d))
 PYEOF
+[[ -s "$APP_DIR/app.py" ]] || { echo "ERROR: app.py empty after placeholder" >&2; exit 1; }
+python3 -m py_compile "$APP_DIR/app.py" || { echo "ERROR: app.py syntax error" >&2; exit 1; }
 
 # ------------------------------------------------------------
 # [5/8] Templates
@@ -1106,8 +1102,7 @@ tr:hover td{background:#1e222a}
        flex-direction:column;gap:12px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
 .modal-head{display:flex;justify-content:space-between;align-items:center}
 .modal-title{font-weight:600;font-size:15px;color:#fff}
-.modal video{width:100%;max-height:65vh;background:#000;border-radius:8px;
-             outline:none}
+.modal video{width:100%;max-height:65vh;background:#000;border-radius:8px;outline:none}
 .modal-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
 .mode-tabs{display:flex;gap:6px}
 .mode-tab{padding:6px 12px;border-radius:6px;background:#2a2f3a;color:#e6e9ef;
@@ -1413,21 +1408,17 @@ function loadVideo(){
   else { hint.textContent = "Range-based chunked stream (best for seeking)"; }
   v.src = url; v.load();
   v.play().catch(()=>{});
-  // Warn if browser likely can't play the container
   const test = document.createElement('video');
   if(ext === "mkv"){
     const can = test.canPlayType('video/x-matroska');
     const canMp4 = test.canPlayType('video/mp4');
     if(!can && mode !== "mp4"){
-      warn.innerHTML = `<div class="warn-box">Your browser may not play MKV directly.
-        Try <b>Force MP4</b> — if that fails, download the file and use VLC.</div>`;
+      warn.innerHTML = `<div class="warn-box">Your browser may not play MKV directly. Try <b>Force MP4</b> — if that fails, download and use VLC.</div>`;
     } else if(!can && !canMp4){
-      warn.innerHTML = `<div class="warn-box">This browser cannot play MKV or MP4.
-        Please download the file and use VLC.</div>`;
+      warn.innerHTML = `<div class="warn-box">This browser cannot play MKV or MP4. Please download and use VLC.</div>`;
     }
-  } else if(!test.canPlayType(`video/${ext || "mp4"}`)){
-    warn.innerHTML = `<div class="warn-box">Container <b>.${ext}</b> may not be
-      supported here. Try <b>Basic</b> or download and use VLC.</div>`;
+  } else if(ext && !test.canPlayType(`video/${ext}`)){
+    warn.innerHTML = `<div class="warn-box">Container <b>.${ext}</b> may not be supported. Try <b>Basic</b> or download and use VLC.</div>`;
   }
 }
 function closeVideo(){
