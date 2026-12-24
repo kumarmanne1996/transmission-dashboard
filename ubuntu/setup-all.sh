@@ -1,6 +1,6 @@
 #!/bin/bash
 # ============================================================
-# Transmission Dashboard — Ubuntu (complete / fixed)
+# Transmission Dashboard — Ubuntu (enhanced)
 # Usage:
 #   sudo bash setup-all.sh
 #   sudo TARGET_USER=ubuntu bash setup-all.sh
@@ -128,7 +128,6 @@ cfg.update({
     "download-queue-size": qsz,
     "seed-queue-enabled": True,
     "seed-queue-size": qsz,
-    # Stop seeding immediately; auto-remove worker handles removal
     "seedRatioLimited": True,
     "seedRatioLimit": 0,
     "idle-seeding-limit": 1,
@@ -181,7 +180,6 @@ from flask import (
     redirect, url_for, session, send_file, abort, Response,
 )
 
-# ---------------- Config ----------------
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-in-production")
 
@@ -202,7 +200,6 @@ USERS = {
     "user":  {"password": os.environ.get("USER_PASS",  "user123"),  "role": "user"},
 }
 
-# ---------------- Logging (7-day retention) ----------------
 handler = TimedRotatingFileHandler(
     str(LOG_DIR / "app.log"), when="midnight", backupCount=7, encoding="utf-8",
 )
@@ -394,7 +391,7 @@ def find_file_by_name(name):
         if pn == lname or pn.rsplit(".",1)[0] == base: return p
     return None
 
-# ---------------- GoFile upload (accurate speed) ----------------
+# ---------------- GoFile upload ----------------
 def upload_gofile(path: Path, on_progress=None):
     last_bytes, last_time = 0, time.time()
     with open(path, "rb") as fh:
@@ -408,8 +405,7 @@ def upload_gofile(path: Path, on_progress=None):
             if dt >= 0.4:
                 speed = int((mon.bytes_read - last_bytes) / dt)
                 last_bytes, last_time = mon.bytes_read, now
-            if on_progress:
-                on_progress(pct, speed)
+            if on_progress: on_progress(pct, speed)
         monitor = MultipartEncoderMonitor(enc, cb)
         r = requests.post(GOFILE_API, data=monitor,
                           headers={"Content-Type": monitor.content_type},
@@ -423,7 +419,7 @@ def upload_gofile(path: Path, on_progress=None):
         if not link: raise RuntimeError("No URL returned")
         return {"link": link, "name": fd.get("fileName") or path.name}
 
-# ---------------- Worker: auto-remove at 100% (no seeding) ----------------
+# ---------------- Worker: auto-remove at 100% ----------------
 def auto_remove_worker():
     while True:
         try:
@@ -449,7 +445,6 @@ def auto_remove_worker():
                             upload_error=f"Too large ({size/1024**3:.1f}GB)")
                         continue
 
-                    # Remove as soon as download is complete, regardless of seeding state
                     if pct >= 0.999 and st != 4:
                         v = find_video_in_torrent(t)
                         if v:
@@ -498,8 +493,7 @@ def upload_worker():
 
                 def cb(pct, speed):
                     fields = {"upload_progress": pct}
-                    if speed is not None:
-                        fields["upload_speed"] = speed
+                    if speed is not None: fields["upload_speed"] = speed
                     upd(row["id"], **fields)
 
                 try:
@@ -754,7 +748,6 @@ def api_resume(eid):
     if not r or not r["transmission_id"]: return jsonify({"error":"Not found"}), 404
     return jsonify({"success": tx_start(r["transmission_id"])})
 
-# User + Admin: cancel — removes torrent + part/actual file
 @app.route("/api/items/<int:eid>/cancel", methods=["POST"])
 @login_required
 def api_cancel(eid):
@@ -775,7 +768,6 @@ def api_cancel(eid):
     log(f"Cancelled: {r['name']} by {session.get('username')}")
     return jsonify({"success": True})
 
-# User + Admin: resubmit — preserves old gofile link; reuses file if present
 @app.route("/api/items/<int:eid>/resubmit", methods=["POST"])
 @login_required
 def api_resubmit(eid):
@@ -825,7 +817,6 @@ def api_resubmit(eid):
     return jsonify({"success":True, "new_entry_id":new_id,
                     "reused_file":reused, "name":name})
 
-# Admin only: delete file
 @app.route("/api/items/<int:eid>/delete-file", methods=["DELETE"])
 @admin_required
 def api_del_file(eid):
@@ -844,7 +835,6 @@ def api_del_file(eid):
     log(f"Delete file: {r['name']} by {session.get('username')}")
     return jsonify({"success":True})
 
-# Admin only: delete DB entry
 @app.route("/api/items/<int:eid>/delete-entry", methods=["DELETE"])
 @admin_required
 def api_del_entry(eid):
@@ -884,10 +874,8 @@ def api_logs():
 def guess_mime(p: Path):
     ext = p.suffix.lower()
     return {
-        ".mp4": "video/mp4",
-        ".m4v": "video/mp4",
-        ".webm": "video/webm",
-        ".mkv": "video/x-matroska",
+        ".mp4": "video/mp4", ".m4v": "video/mp4",
+        ".webm": "video/webm", ".mkv": "video/x-matroska",
     }.get(ext, mimetypes.guess_type(str(p))[0] or "application/octet-stream")
 
 def stream_range(p: Path, mime: str):
@@ -946,11 +934,10 @@ def download_video(eid):
     return send_file(str(full), as_attachment=True, download_name=full.name)
 
 if __name__ == "__main__":
-    # localhost only — Cloudflare tunnel reaches it
     app.run(host="127.0.0.1", port=5000, debug=False)
 PYEOF
 
-# ---- Safe placeholder replacement (fixes truncation bug) ----
+# ---- Safe placeholder replacement ----
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" <<'PYEOF'
 import sys
 p, d = sys.argv[1], sys.argv[2]
@@ -979,12 +966,10 @@ body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
 h1{margin:0 0 6px;font-size:20px;font-weight:600;color:#fff}
 .sub{color:#8892a6;font-size:13px;margin-bottom:24px}
 input{width:100%;padding:11px 14px;margin-bottom:14px;background:#0f1115;
-      color:#e6e9ef;border:1px solid #2a2f3a;border-radius:8px;font-size:14px;
-      transition:border-color .15s,box-shadow .15s}
+      color:#e6e9ef;border:1px solid #2a2f3a;border-radius:8px;font-size:14px}
 input:focus{outline:none;border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.15)}
 button{width:100%;padding:11px;background:#3b82f6;color:#fff;border:none;
-       border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;
-       transition:background .15s}
+       border-radius:8px;font-size:14px;font-weight:500;cursor:pointer}
 button:hover{background:#2563eb}
 .err{color:#f87171;background:rgba(248,113,113,.1);padding:10px 14px;
      border-radius:8px;margin-bottom:16px;font-size:13px;border:1px solid rgba(248,113,113,.3)}
@@ -1078,6 +1063,12 @@ tr:hover td{background:#1e222a}
 .speed-ul{color:#60a5fa}
 .speed-sep{color:#4a5260;margin:0 4px}
 
+.gofile-cell{text-align:center}
+.gofile-btn{display:inline-block;background:#059669;color:#fff;padding:5px 10px;
+            border-radius:6px;font-size:11px;font-weight:500;border:1px solid #059669}
+.gofile-btn:hover{background:#047857;text-decoration:none}
+.gofile-empty{color:#4a5260;font-size:12px}
+
 .status{padding:3px 8px;border-radius:5px;font-size:11px;font-weight:500;
         white-space:nowrap;display:inline-block}
 .st-downloading{background:rgba(59,130,246,.2);color:#93c5fd}
@@ -1159,12 +1150,13 @@ tr:hover td{background:#1e222a}
 <div class="table-wrap">
 <table>
 <thead><tr>
-  <th style="width:28%">Name</th>
-  <th style="width:11%">Status</th>
-  <th style="width:18%">Progress</th>
-  <th style="width:8%">Size</th>
-  <th style="width:14%">Speed</th>
-  <th style="width:21%">Actions</th>
+  <th style="width:26%">Name</th>
+  <th style="width:10%">Status</th>
+  <th style="width:16%">Progress</th>
+  <th style="width:7%">Size</th>
+  <th style="width:13%">Speed</th>
+  <th style="width:8%">GoFile</th>
+  <th style="width:20%">Actions</th>
 </tr></thead>
 <tbody id="list"></tbody>
 </table>
@@ -1284,22 +1276,31 @@ async function refreshItems(page){
       const dlSpeed = t.download_rate || 0;
       const ulSpeed = t.effective_upload_rate || 0;
 
+      // --- GoFile column (separate from Actions) ---
+      const gofileCell = t.gofile_url
+        ? `<a class="gofile-btn" href="${esc(t.gofile_url)}" target="_blank" rel="noopener">Open</a>`
+        : `<span class="gofile-empty">—</span>`;
+
+      // --- Action buttons (only when the action is meaningful) ---
       let actions = "";
       if(t.has_local_file){
         actions += `<button class="primary" onclick="play(${t.id},'${esc(name).replace(/'/g,"\\'")}','${esc(t.file_path||'').split('.').pop()}')">▶ Play</button>`;
         actions += `<a href="/download/${t.id}" style="display:inline-block;background:#2a2f3a;color:#e6e9ef;border:1px solid #363c48;padding:6px 10px;border-radius:6px;font-size:12px;text-decoration:none">⬇</a>`;
       }
-      if(t.gofile_url){
-        actions += `<a href="${esc(t.gofile_url)}" target="_blank" style="display:inline-block;background:#059669;color:#fff;padding:6px 10px;border-radius:6px;font-size:12px;text-decoration:none">GoFile</a>`;
-      }
+      // Resubmit is always meaningful (it can re-download)
       actions += `<button onclick="act('resubmit',${t.id})" title="Reuse file if present, else re-download">↻ Resubmit</button>`;
+      // Cancel only if the entry is still active
       if(status !== "cancelled" && status !== "file_deleted"){
         actions += `<button class="danger" onclick="cancel(${t.id})" title="Remove torrent and file">✕ Cancel</button>`;
       }
       if(IS_ADMIN){
         if(t.can_pause) actions += `<button onclick="act('pause',${t.id})" title="Pause">⏸</button>`;
         if(t.can_resume) actions += `<button onclick="act('resume',${t.id})" title="Resume">▶</button>`;
-        actions += `<button class="warn" onclick="del('delete-file',${t.id})" title="Delete file only">🗑 File</button>`;
+        // Delete File only if a file still exists
+        if(t.has_local_file && !t.file_deleted){
+          actions += `<button class="warn" onclick="del('delete-file',${t.id})" title="Delete file only">🗑 File</button>`;
+        }
+        // Delete Entry always available to admin (row exists)
         actions += `<button class="danger" onclick="del('delete-entry',${t.id})" title="Delete DB entry">🗑 Entry</button>`;
       }
 
@@ -1324,11 +1325,12 @@ async function refreshItems(page){
           <span class="speed-sep">·</span>
           <span class="speed-ul">↑ ${fmtSpeed(ulSpeed)}</span>
         </td>
+        <td class="gofile-cell">${gofileCell}</td>
         <td><div class="actions">${actions}</div></td>
       </tr>`;
     }).join("");
     document.getElementById("list").innerHTML = rows ||
-      '<tr><td colspan="6"><div class="empty"><div class="icon">📭</div>No torrents yet</div></td></tr>';
+      '<tr><td colspan="7"><div class="empty"><div class="icon">📭</div>No torrents yet</div></td></tr>';
     renderPagination();
   }catch(e){ console.error(e); }
 }
@@ -1509,7 +1511,7 @@ fi
 cloudflared --version
 
 # ------------------------------------------------------------
-# [8/8] Cloudflare tunnel + firewall (deny 9091 public)
+# [8/8] Cloudflare tunnel + firewall
 # ------------------------------------------------------------
 echo "=== [8/8] Cloudflare tunnel + firewall ==="
 pkill -f "cloudflared tunnel --url" 2>/dev/null || true
@@ -1545,7 +1547,6 @@ for i in $(seq 1 20); do
     sleep 1
 done
 
-# Firewall — explicitly deny 9091 and 5000 from outside
 if command -v ufw >/dev/null 2>&1; then
     ufw deny 9091/tcp >/dev/null 2>&1 || true
     ufw deny 5000/tcp >/dev/null 2>&1 || true
