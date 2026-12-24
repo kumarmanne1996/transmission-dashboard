@@ -4,6 +4,14 @@
 # Usage:
 #   sudo bash setup-all.sh
 #   sudo TARGET_USER=ubuntu bash setup-all.sh
+#
+# UPDATED — Fixes applied:
+#   1. Non-admin users can add torrents from text box; play button hidden for user
+#   2. GoFile link shows full clickable URL (not button)
+#   3. Header shows system-wide up/down speeds (psutil), not torrent-only
+#   4. Completed downloads stay at 100% progress (not 0%)
+#   5. Filenames with "movierulz" before "-" are truncated (display + disk rename)
+#   6. Total bandwidth (upload+download consolidated) shown next to down/up/RAM
 # ============================================================
 set -euo pipefail
 
@@ -180,6 +188,14 @@ from flask import (
     redirect, url_for, session, send_file, abort, Response,
 )
 
+# ─── FIX #3: psutil for system-wide network + RAM ───
+try:
+    import psutil
+    _PSUTIL_OK = True
+except ImportError:
+    psutil = None
+    _PSUTIL_OK = False
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("SECRET_KEY", "change-me-in-production")
 
@@ -213,6 +229,51 @@ logger.addHandler(_sh)
 
 def log(msg, level="info"):
     getattr(logger, level)(msg)
+
+# ─── FIX #6: filename cleanup helper ───
+def clean_movierulz_name(name):
+    """
+    If 'movierulz' appears before a '-', drop everything up to and
+    including that '-'.  Example: 'movierulz-Movie.mkv' -> 'Movie.mkv'
+    """
+    if not name:
+        return name
+    idx = name.lower().find("movierulz")
+    if idx == -1:
+        return name
+    dash = name.find("-", idx)
+    if dash == -1:
+        return name
+    cleaned = name[dash + 1:].strip()
+    return cleaned or name
+
+# ─── FIX #3: system-wide network rate tracker ───
+_net_lock = threading.Lock()
+_net_prev = None
+if _PSUTIL_OK:
+    try:
+        _c0 = psutil.net_io_counters()
+        _net_prev = {"t": time.time(), "sent": _c0.bytes_sent, "recv": _c0.bytes_recv}
+    except Exception:
+        _net_prev = None
+
+def system_net_rates():
+    """Return (upload_bps, download_bps) for the entire system."""
+    global _net_prev
+    if not _PSUTIL_OK or _net_prev is None:
+        return 0, 0
+    try:
+        with _net_lock:
+            cur = psutil.net_io_counters()
+            now = time.time()
+            dt = max(now - _net_prev["t"], 1e-6)
+            up   = int((cur.bytes_sent - _net_prev["sent"]) / dt)
+            down = int((cur.bytes_recv - _net_prev["recv"]) / dt)
+            _net_prev.update({"t": now, "sent": cur.bytes_sent, "recv": cur.bytes_recv})
+            return up, down
+    except Exception as e:
+        log(f"system_net_rates: {e}", "error")
+        return 0, 0
 
 # ---------------- Transmission RPC ----------------
 _tx_sid = None
@@ -448,11 +509,31 @@ def auto_remove_worker():
                     if pct >= 0.999 and st != 4:
                         v = find_video_in_torrent(t)
                         if v:
-                            try: rel = str(v.relative_to(DOWNLOAD_DIR))
-                            except ValueError: rel = str(v)
-                            upd(r["id"], file_path=rel, size_bytes=v.stat().st_size,
+                            # ─── FIX #5: rename file on disk if movierulz pattern ───
+                            new_v = v
+                            cleaned_fn = clean_movierulz_name(v.name)
+                            if cleaned_fn != v.name:
+                                candidate = v.with_name(cleaned_fn)
+                                if not candidate.exists():
+                                    try:
+                                        v.rename(candidate)
+                                        log(f"Renamed: {v.name} → {cleaned_fn}")
+                                        new_v = candidate
+                                    except OSError as e:
+                                        log(f"Rename failed: {e}", "warning")
+                                else:
+                                    log(f"Rename skipped (exists): {cleaned_fn}", "warning")
+
+                            try: rel = str(new_v.relative_to(DOWNLOAD_DIR))
+                            except ValueError: rel = str(new_v)
+
+                            # ─── FIX #5: also clean DB name to stay in sync ───
+                            db_name = clean_movierulz_name(r["name"] or "")
+                            upd(r["id"], file_path=rel,
+                                size_bytes=new_v.stat().st_size,
                                 torrent_removed=1, transmission_id=None,
-                                upload_status="not_started")
+                                upload_status="not_started",
+                                name=(db_name or r["name"]))
                         else:
                             upd(r["id"], torrent_removed=1, transmission_id=None)
                         tx_remove(r["transmission_id"], delete_local=False)
@@ -590,30 +671,38 @@ def get_metadata():
         "max_dir_gb":    MAX_DOWNLOAD_SIZE_GB,
         "download_speed": 0, "upload_speed": 0, "active": 0,
         "ram": {},
+        "total_bandwidth_bytes": 0,
     }
+
+    # ─── FIX #3: system-wide speeds (not torrent-only) ───
+    try:
+        sys_up, sys_down = system_net_rates()
+        meta["upload_speed"]   = sys_up
+        meta["download_speed"] = sys_down
+    except Exception as e:
+        log(f"system_net_rates failed: {e}", "error")
+
+    # Active count still derived from Transmission
     try:
         for t in live_torrents().values():
-            meta["download_speed"] += int(t.get("rateDownload",0) or 0)
-            meta["upload_speed"]   += int(t.get("rateUpload",  0) or 0)
             if t.get("status") in (3,4,6): meta["active"] += 1
     except Exception: pass
 
-    try:
-        c = db()
-        gs = c.execute("SELECT COALESCE(SUM(upload_speed),0) FROM torrents "
-                       "WHERE upload_status='uploading'").fetchone()[0]
-        c.close()
-        meta["upload_speed"] += int(gs or 0)
-    except Exception: pass
-
-    try:
-        import psutil
-        m = psutil.virtual_memory()
-        meta["ram"] = {"used_gb": round(m.used/1024**3,2),
-                       "total_gb": round(m.total/1024**3,2),
-                       "percent": m.percent}
-    except Exception:
+    # ─── FIX #6: cumulative total bandwidth (system-wide since boot) ───
+    if _PSUTIL_OK:
         try:
+            net = psutil.net_io_counters()
+            meta["total_bandwidth_bytes"] = int(net.bytes_sent + net.bytes_recv)
+        except Exception: pass
+
+    # RAM
+    try:
+        if _PSUTIL_OK:
+            m = psutil.virtual_memory()
+            meta["ram"] = {"used_gb": round(m.used/1024**3,2),
+                           "total_gb": round(m.total/1024**3,2),
+                           "percent": m.percent}
+        else:
             mem = {}
             for line in open("/proc/meminfo"):
                 p = line.split()
@@ -624,7 +713,7 @@ def get_metadata():
             meta["ram"] = {"used_gb": round(used/1024**2,2),
                            "total_gb": round(tot/1024**2,2),
                            "percent": round(used/tot*100,1) if tot else 0}
-        except Exception: pass
+    except Exception: pass
     return meta
 
 # ---------------- Routes ----------------
@@ -653,6 +742,10 @@ def api_items():
     items = []
     for row in rows:
         it = dict(row)
+
+        # ─── FIX #6: clean display name (defence in depth for old entries) ───
+        it["name"] = clean_movierulz_name(it.get("name") or "")
+
         tid = it.get("transmission_id")
         lt = live.get(tid) if tid else None
         it.update({"download_progress":0.0, "download_status":"not_added",
@@ -667,6 +760,8 @@ def api_items():
             it["download_status"] = "file_deleted"
         elif it.get("torrent_removed"):
             it["download_status"] = "completed"
+            # ─── FIX #4: completed downloads stay at 100% ───
+            it["download_progress"] = 100.0
         elif not tid:
             it["download_status"] = "not_added"
         elif lt:
@@ -699,8 +794,9 @@ def api_items():
     return jsonify({"items": items[start:start+pp], "page":page,
                     "per_page":pp, "total":total, "total_pages":total_pages})
 
+# ─── FIX #1: non-admin users can add torrents ───
 @app.route("/api/items/add", methods=["POST"])
-@admin_required
+@login_required                       # was: @admin_required
 def api_add():
     data = request.get_json() or {}
     magnet = (data.get("magnet") or "").strip()
@@ -731,7 +827,7 @@ def api_add():
     except sqlite3.IntegrityError:
         c.close(); return jsonify({"error":"Duplicate"}), 400
     c.close()
-    log(f"Added: {name} (key {key})")
+    log(f"Added: {name} (key {key}) by {session.get('username')}")
     return jsonify({"success":True, "unique_key":key, "name":name})
 
 @app.route("/api/items/<int:eid>/pause", methods=["POST"])
@@ -911,8 +1007,9 @@ def stream_range(p: Path, mime: str):
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     return Response(gen(), status=status, headers=headers, direct_passthrough=True)
 
+# ─── FIX #1: stream is admin-only (play button hidden from users) ───
 @app.route("/stream/<int:eid>")
-@login_required
+@admin_required                       # was: @login_required
 def stream_video(eid):
     r = get_row(eid)
     if not r or not r["file_path"]: abort(404)
@@ -1064,10 +1161,14 @@ tr:hover td{background:#1e222a}
 .speed-sep{color:#4a5260;margin:0 4px}
 
 .gofile-cell{text-align:center}
-.gofile-btn{display:inline-block;background:#059669;color:#fff;padding:5px 10px;
-            border-radius:6px;font-size:11px;font-weight:500;border:1px solid #059669}
-.gofile-btn:hover{background:#047857;text-decoration:none}
 .gofile-empty{color:#4a5260;font-size:12px}
+
+/* ─── FIX #2: clickable full GoFile URL ─── */
+.gofile-link{display:inline-block;color:#60a5fa;font-size:11px;
+             word-break:break-all;overflow-wrap:anywhere;
+             max-width:100%;line-height:1.35;padding:2px 4px;
+             border-radius:4px;transition:background .15s}
+.gofile-link:hover{text-decoration:underline;background:rgba(96,165,250,.08)}
 
 .status{padding:3px 8px;border-radius:5px;font-size:11px;font-weight:500;
         white-space:nowrap;display:inline-block}
@@ -1140,23 +1241,22 @@ tr:hover td{background:#1e222a}
 
 <div class="meta" id="meta"></div>
 
-{% if is_admin %}
+<!-- ─── FIX #1: add form now visible to ALL logged-in users ─── -->
 <form class="add-form" onsubmit="addTorrent(event)">
   <input id="addUrl" placeholder="Magnet link or .torrent URL" autocomplete="off">
   <button type="submit" class="primary">Add Torrent</button>
 </form>
-{% endif %}
 
 <div class="table-wrap">
 <table>
 <thead><tr>
-  <th style="width:26%">Name</th>
-  <th style="width:10%">Status</th>
-  <th style="width:16%">Progress</th>
-  <th style="width:7%">Size</th>
-  <th style="width:13%">Speed</th>
-  <th style="width:8%">GoFile</th>
-  <th style="width:20%">Actions</th>
+  <th style="width:22%">Name</th>
+  <th style="width:9%">Status</th>
+  <th style="width:15%">Progress</th>
+  <th style="width:6%">Size</th>
+  <th style="width:12%">Speed</th>
+  <th style="width:14%">GoFile</th>
+  <th style="width:22%">Actions</th>
 </tr></thead>
 <tbody id="list"></tbody>
 </table>
@@ -1164,7 +1264,7 @@ tr:hover td{background:#1e222a}
 
 <div class="pagination" id="pagination"></div>
 
-<!-- Video modal -->
+<!-- Video modal (admin only — button hidden for non-admin) -->
 <div class="modal-backdrop" id="videoModal">
   <div class="modal">
     <div class="modal-head">
@@ -1185,7 +1285,7 @@ tr:hover td{background:#1e222a}
   </div>
 </div>
 
-<!-- Logs modal -->
+<!-- Logs modal (admin only) -->
 <div class="modal-backdrop" id="logsModal">
   <div class="modal">
     <div class="modal-head">
@@ -1217,7 +1317,7 @@ const STATUS_LABEL = {
   "not_added":"Not added","not_found":"Not found","unknown":"Unknown",
 };
 
-function fmtBytes(n){ if(!n) return "0 B"; const u=["B","KB","MB","GB","TB"]; let i=0;
+function fmtBytes(n){ if(!n) return "0 B"; const u=["B","KB","MB","GB","TB","PB"]; let i=0;
   while(n>=1024&&i<u.length-1){n/=1024;i++;} return n.toFixed(2)+" "+u[i]; }
 function fmtSpeed(n){ if(!n) return "0 B/s"; return fmtBytes(n)+"/s"; }
 function esc(s){ return String(s).replace(/[&<>"']/g,c=>({
@@ -1239,6 +1339,8 @@ async function refreshMeta(){
   try{
     const m = await fetch("/api/metadata").then(r=>r.json());
     const d=m.disk||{}, r=m.ram||{};
+    // ─── FIX #3: labels say "system-wide" for up/down ───
+    // ─── FIX #6: new Total BW card next to down/up/RAM ───
     document.getElementById("meta").innerHTML = `
       <div class="meta-card"><div class="label">Disk</div>
         <div class="value">${d.used_gb||0} / ${d.total_gb||0} GB</div>
@@ -1250,14 +1352,17 @@ async function refreshMeta(){
         <div class="mini-bar"><div style="width:${Math.min(100,(m.downloads_gb||0)/(m.max_dir_gb||50)*100)}%;background:#3b82f6"></div></div></div>
       <div class="meta-card"><div class="label">Download</div>
         <div class="value" style="color:#4ade80">${fmtSpeed(m.download_speed)}</div>
-        <div class="sub">aggregate</div></div>
+        <div class="sub">system-wide</div></div>
       <div class="meta-card"><div class="label">Upload</div>
         <div class="value" style="color:#60a5fa">${fmtSpeed(m.upload_speed)}</div>
-        <div class="sub">torrent + GoFile</div></div>
+        <div class="sub">system-wide</div></div>
       <div class="meta-card"><div class="label">RAM</div>
         <div class="value">${r.used_gb||0} / ${r.total_gb||0} GB</div>
         <div class="sub">${r.percent||0}% used</div>
-        <div class="mini-bar"><div style="width:${r.percent||0}%;background:#a78bfa"></div></div></div>`;
+        <div class="mini-bar"><div style="width:${r.percent||0}%;background:#a78bfa"></div></div></div>
+      <div class="meta-card"><div class="label">Total BW</div>
+        <div class="value" style="color:#fbbf24">${fmtBytes(m.total_bandwidth_bytes||0)}</div>
+        <div class="sub">↑+↓ since boot</div></div>`;
   }catch(e){}
 }
 
@@ -1276,31 +1381,30 @@ async function refreshItems(page){
       const dlSpeed = t.download_rate || 0;
       const ulSpeed = t.effective_upload_rate || 0;
 
-      // --- GoFile column (separate from Actions) ---
+      // ─── FIX #2: full clickable GoFile URL (not button) ───
       const gofileCell = t.gofile_url
-        ? `<a class="gofile-btn" href="${esc(t.gofile_url)}" target="_blank" rel="noopener">Open</a>`
+        ? `<a class="gofile-link" href="${esc(t.gofile_url)}" target="_blank"
+              rel="noopener" title="${esc(t.gofile_url)}">${esc(t.gofile_url)}</a>`
         : `<span class="gofile-empty">—</span>`;
 
-      // --- Action buttons (only when the action is meaningful) ---
+      // ─── FIX #1: play button admin-only; download stays for all ───
       let actions = "";
       if(t.has_local_file){
-        actions += `<button class="primary" onclick="play(${t.id},'${esc(name).replace(/'/g,"\\'")}','${esc(t.file_path||'').split('.').pop()}')">▶ Play</button>`;
+        if(IS_ADMIN){
+          actions += `<button class="primary" onclick="play(${t.id},'${esc(name).replace(/'/g,"\\'")}','${esc(t.file_path||'').split('.').pop()}')">▶ Play</button>`;
+        }
         actions += `<a href="/download/${t.id}" style="display:inline-block;background:#2a2f3a;color:#e6e9ef;border:1px solid #363c48;padding:6px 10px;border-radius:6px;font-size:12px;text-decoration:none">⬇</a>`;
       }
-      // Resubmit is always meaningful (it can re-download)
       actions += `<button onclick="act('resubmit',${t.id})" title="Reuse file if present, else re-download">↻ Resubmit</button>`;
-      // Cancel only if the entry is still active
       if(status !== "cancelled" && status !== "file_deleted"){
         actions += `<button class="danger" onclick="cancel(${t.id})" title="Remove torrent and file">✕ Cancel</button>`;
       }
       if(IS_ADMIN){
         if(t.can_pause) actions += `<button onclick="act('pause',${t.id})" title="Pause">⏸</button>`;
         if(t.can_resume) actions += `<button onclick="act('resume',${t.id})" title="Resume">▶</button>`;
-        // Delete File only if a file still exists
         if(t.has_local_file && !t.file_deleted){
           actions += `<button class="warn" onclick="del('delete-file',${t.id})" title="Delete file only">🗑 File</button>`;
         }
-        // Delete Entry always available to admin (row exists)
         actions += `<button class="danger" onclick="del('delete-entry',${t.id})" title="Delete DB entry">🗑 Entry</button>`;
       }
 
@@ -1380,10 +1484,11 @@ async function addTorrent(e){
   else { document.getElementById("addUrl").value=""; refreshItems(1); }
 }
 
-/* ---------- Video player ---------- */
+/* ---------- Video player (admin only) ---------- */
 let currentVideo = {id: null, ext: null, mode: "optimized"};
 
 function play(id, name, ext){
+  if(!IS_ADMIN) return;
   currentVideo = {id, ext: (ext||"").toLowerCase(), mode: "optimized"};
   document.getElementById("videoTitle").textContent = name||"";
   document.getElementById("downloadLink").href = `/download/${id}`;
@@ -1429,7 +1534,7 @@ function closeVideo(){
   document.getElementById("videoModal").classList.remove("open");
 }
 
-/* ---------- Logs ---------- */
+/* ---------- Logs (admin only) ---------- */
 async function refreshLogs(){
   const level = document.getElementById("logLevel").value;
   const el = document.getElementById("logContent");
