@@ -1,16 +1,6 @@
 #!/bin/bash
 # ============================================================
-# Transmission Dashboard — Ubuntu (optimized)
-# Features:
-#   - Auto-remove torrent from Transmission once 100% downloaded
-#   - 50 GB downloads-dir cap (oldest first, DB entries preserved)
-#   - 50 GB per-torrent cap, 50 concurrent downloads
-#   - RBAC: admin = full control, user = view/play/resubmit/cancel
-#   - GoFile upload with live progress
-#   - Optimized Range-based video streaming + basic fallback
-#   - Live metadata bar (disk, RAM, CPU, speeds)
-#   - Daily-rotated logs, 7-day retention, admin log viewer
-#
+# Transmission Dashboard — Ubuntu (final)
 # Usage:
 #   sudo bash setup-all.sh
 #   sudo TARGET_USER=ubuntu bash setup-all.sh
@@ -20,7 +10,7 @@ set -euo pipefail
 . /etc/os-release
 case "${ID:-} ${ID_LIKE:-}" in
     *ubuntu*|*debian*) ;;
-    *) echo "Ubuntu/Debian only (got ${PRETTY_NAME:-unknown})." >&2; exit 1 ;;
+    *) echo "Ubuntu/Debian only." >&2; exit 1 ;;
 esac
 
 if [[ -z "${TARGET_USER:-}" ]]; then
@@ -28,7 +18,7 @@ if [[ -z "${TARGET_USER:-}" ]]; then
         if id "$u" >/dev/null 2>&1; then TARGET_USER="$u"; break; fi
     done
 fi
-: "${TARGET_USER:?Set TARGET_USER=<login-user> (e.g. ubuntu)}"
+: "${TARGET_USER:?Set TARGET_USER=<login-user>}"
 
 USER_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
 DOWNLOADS_PARENT="$USER_HOME/Downloads"
@@ -45,7 +35,7 @@ MAX_TORRENT_SIZE_GB=50
 MAX_QUEUE_SIZE=50
 
 echo "OS:             ${PRETTY_NAME:-unknown}"
-echo "Target user:    $TARGET_USER (home=$USER_HOME)"
+echo "Target user:    $TARGET_USER ($USER_HOME)"
 echo "Download dir:   $DOWNLOAD_DIR"
 echo "Limits:         dir=${MAX_DOWNLOAD_SIZE_GB}GB  per-torrent=${MAX_TORRENT_SIZE_GB}GB  queue=${MAX_QUEUE_SIZE}"
 
@@ -57,17 +47,15 @@ systemctl stop transmission-dashboard 2>/dev/null || true
 systemctl stop transmission-daemon   2>/dev/null || true
 systemctl stop cloudflared-quick     2>/dev/null || true
 rm -rf "$APP_DIR" 2>/dev/null || true
-rm -f  /tmp/cloudflared.log 2>/dev/null || true
+rm -f /tmp/cloudflared.log 2>/dev/null || true
 for legacy in /var/lib/transmission-daemon/downloads /var/lib/transmission-daemon/incomplete; do
     [[ -d "$legacy" ]] && rm -rf "$legacy" 2>/dev/null || true
 done
-mkdir -p "$DOWNLOAD_DIR"
+mkdir -p "$DOWNLOAD_DIR" "$LOG_DIR"
 if [[ -d "$DOWNLOADS_PARENT" ]]; then
     find "$DOWNLOADS_PARENT" -mindepth 1 -maxdepth 1 \
         ! -name "torrent_downloads" -exec rm -rf {} + 2>/dev/null || true
 fi
-mkdir -p "$LOG_DIR"
-chown -R "$APP_USER:$APP_USER" "$LOG_DIR" 2>/dev/null || true
 
 # ------------------------------------------------------------
 # [1/8] Install dependencies
@@ -82,17 +70,15 @@ TX_GROUP="debian-transmission"
 id -u "$TX_USER" >/dev/null 2>&1 || { echo "ERROR: $TX_USER missing." >&2; exit 1; }
 
 # ------------------------------------------------------------
-# [2/8] Configure Transmission
+# [2/8] Configure Transmission — RPC localhost only
 # ------------------------------------------------------------
-echo "=== [2/8] Configuring Transmission ==="
+echo "=== [2/8] Configuring Transmission (internal RPC only) ==="
 
-# Pipefail-safe service detection
 TX_SERVICE=""
 for svc in transmission-daemon transmission; do
     if systemctl cat "${svc}.service" >/dev/null 2>&1; then TX_SERVICE="$svc"; break; fi
 done
 [[ -z "$TX_SERVICE" ]] && { echo "ERROR: no Transmission unit." >&2; exit 1; }
-echo "Using service: $TX_SERVICE"
 
 systemctl stop "$TX_SERVICE" 2>/dev/null || true
 if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -110,13 +96,13 @@ chmod g+s "$DOWNLOAD_DIR"
 if [[ -d "$RESUME_DIR" ]]; then
     for f in "$RESUME_DIR"/*.resume; do
         [[ -f "$f" ]] || continue
-        python3 - "$f" "$DOWNLOAD_DIR" <<'PYEOF'
+        python3 - "$f" "$DOWNLOAD_DIR" <<'PY'
 import json, sys
 try:
     d = json.load(open(sys.argv[1])); d["download-dir"] = sys.argv[2]
     json.dump(d, open(sys.argv[1], "w"))
 except Exception: pass
-PYEOF
+PY
     done
     chown -R "$TX_USER:$TX_GROUP" "$RESUME_DIR"
 fi
@@ -126,12 +112,16 @@ import json, sys
 path, dl, qsz = sys.argv[1], sys.argv[2], int(sys.argv[3])
 cfg = json.load(open(path))
 cfg.update({
+    # RPC locked down: localhost only, whitelist enforced
     "rpc-enabled": True,
     "rpc-port": 9091,
+    "rpc-bind-address": "127.0.0.1",
     "rpc-authentication-required": False,
     "rpc-username": "", "rpc-password": "",
-    "rpc-whitelist-enabled": False, "rpc-whitelist": "0.0.0.0",
-    "rpc-host-whitelist-enabled": False, "rpc-host-whitelist": "*",
+    "rpc-whitelist-enabled": True,
+    "rpc-whitelist": "127.0.0.1",
+    "rpc-host-whitelist-enabled": False,
+    "rpc-host-whitelist": "*",
     "download-dir": dl,
     "incomplete-dir-enabled": False,
     "umask": 0,
@@ -139,8 +129,8 @@ cfg.update({
     "download-queue-size": qsz,
     "seed-queue-enabled": True,
     "seed-queue-size": qsz,
-    "seedRatioLimit": 0,
     "seedRatioLimited": True,
+    "seedRatioLimit": 0,
 })
 json.dump(cfg, open(path, "w"), indent=2)
 EOF
@@ -158,7 +148,7 @@ EOF
 fi
 
 systemctl enable "$TX_SERVICE"
-systemctl start  "$TX_SERVICE"
+systemctl start "$TX_SERVICE"
 sleep 2
 systemctl is-active --quiet "$TX_SERVICE" || { systemctl status "$TX_SERVICE" --no-pager >&2; exit 1; }
 echo "Transmission RPC HTTP $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:9091/transmission/rpc || true)"
@@ -175,12 +165,11 @@ chown -R "$APP_USER:$APP_USER" "$LOG_DIR"
 # [4/8] app.py
 # ------------------------------------------------------------
 cat > "$APP_DIR/app.py" <<'PYEOF'
-import os, json, uuid, sqlite3, time, threading, subprocess, mimetypes
+import os, json, uuid, sqlite3, time, threading, subprocess, mimetypes, logging
 import urllib.request, urllib.error, urllib.parse
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
 from functools import wraps
-import logging
 from logging.handlers import TimedRotatingFileHandler
 
 import requests
@@ -202,10 +191,9 @@ LOG_DIR.mkdir(parents=True, exist_ok=True)
 MAX_DOWNLOAD_SIZE_GB = int(os.environ.get("MAX_DIR_GB", "50"))
 MAX_TORRENT_SIZE_GB  = int(os.environ.get("MAX_TORRENT_GB", "50"))
 MAX_QUEUE_SIZE       = int(os.environ.get("MAX_QUEUE", "50"))
-TRANSMISSION_RPC     = os.environ.get("TRANSMISSION_RPC",
-                                      "http://127.0.0.1:9091/transmission/rpc")
-GOFILE_API  = "https://upload.gofile.io/uploadFile"
-VIDEO_EXTS  = (".mp4", ".mkv")
+TRANSMISSION_RPC     = os.environ.get("TRANSMISSION_RPC", "http://127.0.0.1:9091/transmission/rpc")
+GOFILE_API           = "https://upload.gofile.io/uploadFile"
+VIDEO_EXTS           = (".mp4", ".mkv", ".webm", ".m4v")
 
 USERS = {
     "admin": {"password": os.environ.get("ADMIN_PASS", "admin123"), "role": "admin"},
@@ -214,16 +202,15 @@ USERS = {
 
 # ---------------- Logging (7-day retention) ----------------
 handler = TimedRotatingFileHandler(
-    str(LOG_DIR / "app.log"),
-    when="midnight", backupCount=7, encoding="utf-8",
+    str(LOG_DIR / "app.log"), when="midnight", backupCount=7, encoding="utf-8",
 )
 handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(message)s"))
 logger = logging.getLogger("dashboard")
 logger.setLevel(logging.INFO)
 logger.addHandler(handler)
-sh = logging.StreamHandler()
-sh.setFormatter(handler.formatter)
-logger.addHandler(sh)
+_sh = logging.StreamHandler()
+_sh.setFormatter(handler.formatter)
+logger.addHandler(_sh)
 
 def log(msg, level="info"):
     getattr(logger, level)(msg)
@@ -260,8 +247,7 @@ def live_torrents():
         })
         return {t["id"]: t for t in r.get("arguments", {}).get("torrents", [])}
     except Exception as e:
-        log(f"live_torrents failed: {e}", "error")
-        return {}
+        log(f"live_torrents failed: {e}", "error"); return {}
 
 def tx_add(magnet):
     try:
@@ -269,8 +255,7 @@ def tx_add(magnet):
         a = r.get("arguments", {})
         return a.get("torrent-added") or a.get("torrent-duplicate")
     except Exception as e:
-        log(f"tx_add failed: {e}", "error")
-        return None
+        log(f"tx_add failed: {e}", "error"); return None
 
 def tx_remove(tid, delete_local=False):
     try: _rpc("torrent-remove", {"ids": [tid], "delete-local-data": delete_local}); return True
@@ -294,9 +279,7 @@ def magnet_name(m):
 
 # ---------------- Database ----------------
 def db():
-    c = sqlite3.connect(DB_PATH)
-    c.row_factory = sqlite3.Row
-    return c
+    c = sqlite3.connect(DB_PATH); c.row_factory = sqlite3.Row; return c
 
 def init_db():
     c = db()
@@ -314,6 +297,7 @@ def init_db():
             torrent_removed INTEGER DEFAULT 0,
             upload_status TEXT DEFAULT 'not_started',
             upload_progress INTEGER DEFAULT 0,
+            upload_speed INTEGER DEFAULT 0,
             gofile_url TEXT,
             upload_error TEXT,
             added_by TEXT DEFAULT 'user'
@@ -328,6 +312,10 @@ def upd(entry_id, **fields):
     vals = list(fields.values()) + [entry_id]
     c = db(); c.execute(f"UPDATE torrents SET {cols} WHERE id=?", vals); c.commit(); c.close()
 
+def get_row(entry_id):
+    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (entry_id,)).fetchone(); c.close()
+    return r
+
 # ---------------- Auth / RBAC ----------------
 def login_required(f):
     @wraps(f)
@@ -340,17 +328,15 @@ def admin_required(f):
     @wraps(f)
     def d(*a, **k):
         if not session.get("logged_in"): return redirect(url_for("login"))
-        if session.get("role") != "admin": return jsonify({"error": "Admin only"}), 403
+        if session.get("role") != "admin": return jsonify({"error":"Admin only"}), 403
         return f(*a, **k)
     return d
 
 @app.context_processor
 def inject_ctx():
-    return {
-        "current_user": session.get("username"),
-        "current_role": session.get("role"),
-        "is_admin": session.get("role") == "admin",
-    }
+    return {"current_user": session.get("username"),
+            "current_role": session.get("role"),
+            "is_admin": session.get("role") == "admin"}
 
 @app.route("/login", methods=["GET","POST"])
 def login():
@@ -393,8 +379,7 @@ def find_video_in_torrent(t):
         n = f.get("name","")
         if not n.lower().endswith(VIDEO_EXTS): continue
         full = ddir / n
-        if full.is_file() and full.stat().st_size > 0:
-            return full
+        if full.is_file() and full.stat().st_size > 0: return full
     return None
 
 def find_file_by_name(name):
@@ -404,22 +389,26 @@ def find_file_by_name(name):
     for p in DOWNLOAD_DIR.rglob("*"):
         if not p.is_file(): continue
         pn = p.name.lower()
-        if pn == lname or pn.rsplit(".",1)[0] == base:
-            return p
+        if pn == lname or pn.rsplit(".",1)[0] == base: return p
     return None
 
-# ---------------- GoFile upload ----------------
+# ---------------- GoFile upload (tracks live speed) ----------------
 def upload_gofile(path: Path, on_progress=None):
-    last = -1
+    last_bytes, last_time, last_pct = 0, time.time(), -1
     with open(path, "rb") as fh:
         enc = MultipartEncoder(fields={"file": (path.name, fh, "application/octet-stream")})
         def cb(mon):
-            nonlocal last
+            nonlocal last_bytes, last_time, last_pct
+            now = time.time()
             if mon.len:
                 pct = min(99, int(mon.bytes_read / mon.len * 100))
-                if pct != last:
-                    last = pct
-                    if on_progress: on_progress(pct)
+                dt = now - last_time
+                speed = int((mon.bytes_read - last_bytes) / dt) if dt >= 0.5 else None
+                if speed is not None:
+                    last_bytes, last_time = mon.bytes_read, now
+                if pct != last_pct or speed is not None:
+                    last_pct = pct
+                    if on_progress: on_progress(pct, speed)
         monitor = MultipartEncoderMonitor(enc, cb)
         r = requests.post(GOFILE_API, data=monitor,
                           headers={"Content-Type": monitor.content_type},
@@ -435,15 +424,13 @@ def upload_gofile(path: Path, on_progress=None):
 
 # ---------------- Worker: auto-remove completed / oversized ----------------
 def auto_remove_worker():
-    """Remove torrents from Transmission when 100% done (keep file)."""
     while True:
         try:
             c = db()
-            rows = c.execute("""
-                SELECT id, name, transmission_id FROM torrents
-                WHERE transmission_id IS NOT NULL AND torrent_removed = 0
-            """).fetchall()
-            c.close()
+            rows = c.execute(
+                "SELECT id, name, transmission_id FROM torrents "
+                "WHERE transmission_id IS NOT NULL AND torrent_removed = 0"
+            ).fetchall(); c.close()
             if rows:
                 live = live_torrents()
                 for r in rows:
@@ -453,24 +440,22 @@ def auto_remove_worker():
                     pct  = t.get("percentDone", 0) or 0
                     st   = t.get("status", 0)
 
-                    # Oversized torrent — reject
                     if size > MAX_TORRENT_SIZE_GB * 1024**3:
-                        log(f"Rejecting oversized torrent {r['name']} "
-                            f"({size/1024**3:.1f} GB > {MAX_TORRENT_SIZE_GB} GB)", "warning")
+                        log(f"Reject oversized torrent: {r['name']} "
+                            f"({size/1024**3:.1f}GB > {MAX_TORRENT_SIZE_GB}GB)", "warning")
                         tx_remove(r["transmission_id"], delete_local=True)
                         upd(r["id"], transmission_id=None, torrent_removed=1,
                             file_deleted=1, upload_status="failed",
-                            upload_error=f"Torrent too large ({size/1024**3:.1f} GB)")
+                            upload_error=f"Too large ({size/1024**3:.1f}GB)")
                         continue
 
-                    # Completed — remove from Transmission
+                    # Completed → remove torrent (keep file)
                     if pct >= 1.0 and st in (0, 5, 6):
                         v = find_video_in_torrent(t)
                         if v:
                             try: rel = str(v.relative_to(DOWNLOAD_DIR))
                             except ValueError: rel = str(v)
-                            upd(r["id"], file_path=rel,
-                                size_bytes=v.stat().st_size,
+                            upd(r["id"], file_path=rel, size_bytes=v.stat().st_size,
                                 torrent_removed=1, transmission_id=None,
                                 upload_status="not_started")
                         else:
@@ -499,29 +484,40 @@ def upload_worker():
                       AND file_deleted = 0
                       AND file_path IS NOT NULL
                     ORDER BY id ASC LIMIT 1
-                """).fetchone()
-                c.close()
+                """).fetchone(); c.close()
                 if not row: continue
 
                 fp = DOWNLOAD_DIR / row["file_path"]
                 if not fp.is_file():
-                    upd(row["id"], upload_status="failed",
-                        upload_error="File missing on disk")
+                    upd(row["id"], upload_status="failed", upload_error="File missing")
                     continue
 
                 upd(row["id"], upload_status="uploading", upload_progress=0,
-                    upload_error=None, size_bytes=fp.stat().st_size)
+                    upload_speed=0, upload_error=None, size_bytes=fp.stat().st_size)
                 log(f"Upload start: {row['name']}")
-                def cb(p): upd(row["id"], upload_progress=p)
+
+                def cb(pct, speed):
+                    upd(row["id"], upload_progress=pct,
+                        upload_speed=speed if speed is not None else 0)
+
                 try:
                     res = upload_gofile(fp, on_progress=cb)
-                    upd(row["id"], upload_status="completed",
-                        upload_progress=100, gofile_url=res["link"])
-                    log(f"Upload complete: {row['name']} → {res['link']}")
+                    # Guard against cancel that happened during upload
+                    current = get_row(row["id"])
+                    if current and current["upload_status"] == "cancelled":
+                        log(f"Upload finished but entry was cancelled: {row['name']}", "warning")
+                    else:
+                        upd(row["id"], upload_status="completed",
+                            upload_progress=100, upload_speed=0, gofile_url=res["link"])
+                        log(f"Upload complete: {row['name']} → {res['link']}")
                 except Exception as e:
-                    upd(row["id"], upload_status="failed",
-                        upload_error=str(e)[:500], upload_progress=0)
-                    log(f"Upload failed: {row['name']} — {e}", "error")
+                    current = get_row(row["id"])
+                    if current and current["upload_status"] == "cancelled":
+                        pass
+                    else:
+                        upd(row["id"], upload_status="failed",
+                            upload_error=str(e)[:500], upload_progress=0, upload_speed=0)
+                        log(f"Upload failed: {row['name']} — {e}", "error")
             finally:
                 _upload_lock.release()
         except Exception as e:
@@ -557,36 +553,50 @@ def cap_worker():
                 total = sum(x[1] for x in files)
                 if total > cap:
                     files.sort(key=lambda x: x[0])
-                    for mtime, size, full, rel in files:
+                    for _, size, full, rel in files:
                         if total <= cap: break
                         if safe_unlink(full):
                             total -= size
-                            # Update ALL entries referencing this file
                             c = db()
-                            c.execute("""UPDATE torrents
-                                         SET file_deleted=1, file_path=NULL, size_bytes=0
+                            c.execute("""UPDATE torrents SET file_deleted=1,
+                                         file_path=NULL, size_bytes=0
                                          WHERE file_path=?""", (rel,))
                             c.commit(); c.close()
-                            log(f"Cap cleanup: deleted {rel} ({size/1024**2:.1f} MB)")
+                            log(f"Cap cleanup: {rel} ({size/1024**2:.1f}MB)")
         except Exception as e:
             log(f"cap_worker: {e}", "error")
         time.sleep(60)
 
 threading.Thread(target=cap_worker, daemon=True).start()
 
+# ---------------- Worker: log cleanup (keep 7 days) ----------------
+def log_cleanup_worker():
+    while True:
+        try:
+            cutoff = time.time() - 7 * 86400
+            for f in LOG_DIR.glob("app.log*"):
+                try:
+                    if f.stat().st_mtime < cutoff:
+                        f.unlink()
+                        log(f"Removed old log: {f.name}")
+                except OSError: pass
+        except Exception: pass
+        time.sleep(3600)
+
+threading.Thread(target=log_cleanup_worker, daemon=True).start()
+
 # ---------------- Metadata ----------------
 def get_metadata():
     import shutil
     d = shutil.disk_usage("/")
     meta = {
-        "disk": {
-            "total_gb": round(d.total/1024**3, 2),
-            "used_gb":  round(d.used /1024**3, 2),
-            "percent":  round(d.used / d.total * 100, 1),
-        },
-        "downloads_gb":  round(dir_size_bytes()/1024**3, 2),
+        "disk": {"total_gb": round(d.total/1024**3,2),
+                 "used_gb":  round(d.used /1024**3,2),
+                 "percent":  round(d.used / d.total * 100,1)},
+        "downloads_gb":  round(dir_size_bytes()/1024**3,2),
+        "max_dir_gb":    MAX_DOWNLOAD_SIZE_GB,
         "download_speed": 0, "upload_speed": 0, "active": 0,
-        "ram": {}, "cpu": {},
+        "ram": {},
     }
     try:
         for t in live_torrents().values():
@@ -594,21 +604,31 @@ def get_metadata():
             meta["upload_speed"]   += int(t.get("rateUpload",  0) or 0)
             if t.get("status") in (3,4,6): meta["active"] += 1
     except Exception: pass
+
+    # Add live gofile upload speed
+    try:
+        c = db()
+        gs = c.execute("SELECT COALESCE(SUM(upload_speed),0) FROM torrents "
+                       "WHERE upload_status='uploading'").fetchone()[0]
+        c.close()
+        meta["upload_speed"] += int(gs or 0)
+    except Exception: pass
+
+    # RAM (no CPU/battery)
     try:
         import psutil
         m = psutil.virtual_memory()
         meta["ram"] = {"used_gb": round(m.used/1024**3,2),
                        "total_gb": round(m.total/1024**3,2),
                        "percent": m.percent}
-        meta["cpu"] = {"percent": psutil.cpu_percent(interval=0.05),
-                       "load":    round(os.getloadavg()[0], 2)}
     except Exception:
         try:
             mem = {}
             for line in open("/proc/meminfo"):
                 p = line.split()
                 if len(p) >= 2: mem[p[0].rstrip(":")] = int(p[1])
-            tot = mem.get("MemTotal",0); av = mem.get("MemAvailable", mem.get("MemFree",0))
+            tot = mem.get("MemTotal",0)
+            av = mem.get("MemAvailable", mem.get("MemFree",0))
             used = tot - av
             meta["ram"] = {"used_gb": round(used/1024**2,2),
                            "total_gb": round(tot/1024**2,2),
@@ -637,22 +657,19 @@ def api_items():
     page = max(1, int(request.args.get("page", 1)))
     pp = 50
     live = live_torrents()
-    c = db()
-    rows = c.execute("SELECT * FROM torrents ORDER BY id DESC").fetchall()
-    c.close()
+    c = db(); rows = c.execute("SELECT * FROM torrents ORDER BY id DESC").fetchall(); c.close()
 
     items = []
     for row in rows:
         it = dict(row)
         tid = it.get("transmission_id")
         lt = live.get(tid) if tid else None
-        it.update({
-            "download_progress":0.0, "download_status":"not_added",
-            "download_rate":0, "upload_rate":0,
-            "total_size": it.get("size_bytes",0) or 0,
-            "eta":-1, "can_pause":False, "can_resume":False,
-            "has_local_file":False,
-        })
+        it.update({"download_progress":0.0, "download_status":"not_added",
+                   "download_rate":0, "upload_rate":0,
+                   "total_size": it.get("size_bytes",0) or 0,
+                   "can_pause":False, "can_resume":False,
+                   "has_local_file":False})
+
         if it.get("file_deleted") and it.get("torrent_removed"):
             it["download_status"] = "cancelled"
         elif it.get("file_deleted"):
@@ -665,54 +682,50 @@ def api_items():
             pct = float(lt.get("percentDone",0) or 0)
             it["download_progress"] = round(pct*100, 1)
             sc = lt.get("status",0)
-            it["download_status"] = {
-                0:"paused",1:"queued",2:"checking",3:"queued",
-                4:"downloading",5:"queued",6:"seeding",
-            }.get(sc,"unknown")
+            it["download_status"] = {0:"paused",1:"queued",2:"checking",
+                                     3:"queued",4:"downloading",5:"queued",
+                                     6:"seeding"}.get(sc,"unknown")
             it["download_rate"] = int(lt.get("rateDownload",0) or 0)
-            it["upload_rate"]   = int(lt.get("rateUpload",0) or 0)
+            it["upload_rate"]   = int(lt.get("rateUpload",  0) or 0)
             it["total_size"]    = int(lt.get("totalSize",0) or 0)
-            it["eta"] = int(lt.get("eta",-1) or -1)
-            it["can_pause"]  = sc in (3,4)
-            it["can_resume"] = sc == 0
+            it["can_pause"]     = sc in (3,4)
+            it["can_resume"]    = sc == 0
         else:
             it["download_status"] = "not_found"
 
         fp = it.get("file_path")
         if fp and not it.get("file_deleted"):
             it["has_local_file"] = (DOWNLOAD_DIR / fp).is_file()
+
+        # Effective upload rate: gofile upload speed OR torrent upload speed
+        gofile_speed = int(it.get("upload_speed", 0) or 0)
+        it["effective_upload_rate"] = max(it["upload_rate"], gofile_speed)
         items.append(it)
 
     total = len(items)
     total_pages = max(1, (total + pp - 1) // pp)
     page = min(page, total_pages)
     start = (page - 1) * pp
-    return jsonify({
-        "items": items[start:start+pp], "page":page,
-        "per_page":pp, "total":total, "total_pages":total_pages,
-    })
+    return jsonify({"items": items[start:start+pp], "page":page,
+                    "per_page":pp, "total":total, "total_pages":total_pages})
 
-# Admin: add
 @app.route("/api/items/add", methods=["POST"])
 @admin_required
 def api_add():
     data = request.get_json() or {}
     magnet = (data.get("magnet") or "").strip()
-    if not magnet: return jsonify({"error": "Magnet required"}), 400
+    if not magnet: return jsonify({"error":"Magnet required"}), 400
 
-    # Queue size guard
     c = db()
     active = c.execute(
         "SELECT COUNT(*) FROM torrents WHERE torrent_removed=0 AND file_deleted=0"
-    ).fetchone()[0]
-    c.close()
+    ).fetchone()[0]; c.close()
     if active >= MAX_QUEUE_SIZE:
-        return jsonify({"error": f"Queue full ({MAX_QUEUE_SIZE} active max)"}), 400
+        return jsonify({"error": f"Queue full ({MAX_QUEUE_SIZE} active)"}), 400
 
     key = uuid.uuid4().hex[:16].upper()
     name = magnet_name(magnet) or "Unnamed"
-    t = tx_add(magnet)
-    tid = t.get("id") if t else None
+    t = tx_add(magnet); tid = t.get("id") if t else None
     if t and t.get("name"): name = t["name"]
     elif tid:
         lt = live_torrents().get(tid)
@@ -723,57 +736,60 @@ def api_add():
         c.execute(
             "INSERT INTO torrents (unique_key, magnet, name, added_at, transmission_id, added_by) "
             "VALUES (?,?,?,?,?,?)",
-            (key, magnet, name, datetime.now().isoformat(),
-             tid, session.get("username","admin")))
+            (key, magnet, name, datetime.now().isoformat(), tid, session.get("username","admin")))
         c.commit()
     except sqlite3.IntegrityError:
         c.close(); return jsonify({"error":"Duplicate"}), 400
     c.close()
-    log(f"Added: {name} (magnet key {key})")
+    log(f"Added: {name} (key {key})")
     return jsonify({"success":True, "unique_key":key, "name":name})
 
-# Admin: pause / resume
 @app.route("/api/items/<int:eid>/pause", methods=["POST"])
 @admin_required
 def api_pause(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone(); c.close()
+    r = get_row(eid)
     if not r or not r["transmission_id"]: return jsonify({"error":"Not found"}), 404
     return jsonify({"success": tx_stop(r["transmission_id"])})
 
 @app.route("/api/items/<int:eid>/resume", methods=["POST"])
 @admin_required
 def api_resume(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone(); c.close()
+    r = get_row(eid)
     if not r or not r["transmission_id"]: return jsonify({"error":"Not found"}), 404
     return jsonify({"success": tx_start(r["transmission_id"])})
 
-# User + Admin: cancel (remove torrent + part file)
+# User + Admin: cancel — removes torrent + part/actual file
 @app.route("/api/items/<int:eid>/cancel", methods=["POST"])
 @login_required
 def api_cancel(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone()
-    if not r: c.close(); return jsonify({"error":"Not found"}), 404
+    r = get_row(eid)
+    if not r: return jsonify({"error":"Not found"}), 404
+
     if r["transmission_id"]:
         tx_remove(r["transmission_id"], delete_local=True)
+
     if r["file_path"]:
         safe_unlink(DOWNLOAD_DIR / r["file_path"])
-    c.execute("""UPDATE torrents
-                 SET torrent_removed=1, file_deleted=1, transmission_id=NULL,
-                     file_path=NULL, size_bytes=0
-                 WHERE id=?""", (eid,))
+
+    c = db()
+    c.execute("""UPDATE torrents SET upload_status='cancelled',
+                 torrent_removed=1, file_deleted=1, transmission_id=NULL,
+                 file_path=NULL, size_bytes=0, upload_speed=0 WHERE id=?""", (eid,))
     c.commit(); c.close()
-    log(f"Cancelled: {r['name']}")
+    log(f"Cancelled: {r['name']} by {session.get('username')}")
     return jsonify({"success": True})
 
-# User + Admin: resubmit
+# User + Admin: resubmit — preserves old gofile link; reuses file if present
 @app.route("/api/items/<int:eid>/resubmit", methods=["POST"])
 @login_required
 def api_resubmit(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone()
-    if not r: c.close(); return jsonify({"error":"Not found"}), 404
+    r = get_row(eid)
+    if not r: return jsonify({"error":"Not found"}), 404
 
     magnet = r["magnet"]
     name   = r["name"] or magnet_name(magnet) or "Unnamed"
+
+    # Look for existing file first
     existing = None
     if r["file_path"]:
         cand = DOWNLOAD_DIR / r["file_path"]
@@ -783,6 +799,8 @@ def api_resubmit(eid):
 
     new_key = uuid.uuid4().hex[:16].upper()
     reused = False
+
+    c = db()
     if existing:
         try: rel = str(existing.relative_to(DOWNLOAD_DIR))
         except ValueError: rel = str(existing)
@@ -793,8 +811,7 @@ def api_resubmit(eid):
              rel, existing.stat().st_size, session.get("username","user")))
         reused = True
     else:
-        t = tx_add(magnet)
-        tid = t.get("id") if t else None
+        t = tx_add(magnet); tid = t.get("id") if t else None
         new_name = (t.get("name") if t else None) or name
         c.execute(
             "INSERT INTO torrents (unique_key, magnet, name, added_at, "
@@ -809,52 +826,38 @@ def api_resubmit(eid):
     except sqlite3.IntegrityError:
         c.close(); return jsonify({"error":"Insert failed"}), 400
     c.close()
-    log(f"Resubmit: {name} → new entry {new_id} (reused={reused}) "
-        f"by {session.get('username')}")
+    log(f"Resubmit: {name} → entry {new_id} (reused={reused}) by {session.get('username')}")
     return jsonify({"success":True, "new_entry_id":new_id,
                     "reused_file":reused, "name":name})
 
-# Admin only: delete variants
-@app.route("/api/items/<int:eid>/delete-torrent", methods=["DELETE"])
-@admin_required
-def api_del_torrent(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone()
-    if not r: c.close(); return jsonify({"error":"Not found"}), 404
-    if r["transmission_id"]:
-        tx_remove(r["transmission_id"], delete_local=False)
-    c.execute("""UPDATE torrents SET torrent_removed=1, transmission_id=NULL
-                 WHERE id=?""", (eid,))
-    c.commit(); c.close()
-    log(f"Delete torrent: {r['name']} (by {session.get('username')})")
-    return jsonify({"success":True})
-
+# Admin only: delete file
 @app.route("/api/items/<int:eid>/delete-file", methods=["DELETE"])
 @admin_required
 def api_del_file(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone()
-    if not r: c.close(); return jsonify({"error":"Not found"}), 404
+    r = get_row(eid)
+    if not r: return jsonify({"error":"Not found"}), 404
     if r["transmission_id"]: tx_stop(r["transmission_id"])
     fp = r["file_path"]
     if fp:
-        # Only unlink if no other entry references this file
+        c = db()
         others = c.execute(
             "SELECT COUNT(*) FROM torrents WHERE file_path=? AND id!=? AND file_deleted=0",
-            (fp, eid)).fetchone()[0]
+            (fp, eid)).fetchone()[0]; c.close()
         if others == 0:
             safe_unlink(DOWNLOAD_DIR / fp)
-    c.execute("""UPDATE torrents SET file_deleted=1, file_path=NULL, size_bytes=0
-                 WHERE id=?""", (eid,))
-    c.commit(); c.close()
-    log(f"Delete file: {r['name']} (by {session.get('username')})")
+    upd(eid, file_deleted=1, file_path=None, size_bytes=0)
+    log(f"Delete file: {r['name']} by {session.get('username')}")
     return jsonify({"success":True})
 
+# Admin only: delete DB entry
 @app.route("/api/items/<int:eid>/delete-entry", methods=["DELETE"])
 @admin_required
 def api_del_entry(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone()
-    if not r: c.close(); return jsonify({"error":"Not found"}), 404
+    r = get_row(eid)
+    if not r: return jsonify({"error":"Not found"}), 404
     if r["transmission_id"]: tx_remove(r["transmission_id"], delete_local=False)
     fp = r["file_path"]
+    c = db()
     c.execute("DELETE FROM torrents WHERE id=?", (eid,))
     if fp:
         others = c.execute(
@@ -863,17 +866,16 @@ def api_del_entry(eid):
         if others == 0:
             safe_unlink(DOWNLOAD_DIR / fp)
     c.commit(); c.close()
-    log(f"Delete entry: {r['name']} (by {session.get('username')})")
+    log(f"Delete entry: {r['name']} by {session.get('username')}")
     return jsonify({"success":True})
 
-# Admin: logs
 @app.route("/api/logs")
 @admin_required
 def api_logs():
     lines = min(2000, max(10, int(request.args.get("lines", 500))))
     level = (request.args.get("level") or "").upper()
     out = []
-    files = sorted(LOG_DIR.glob("app.log*"), reverse=True)
+    files = sorted(LOG_DIR.glob("app.log*"), key=lambda p: p.stat().st_mtime, reverse=True)
     for f in files:
         try:
             with open(f, "r", errors="ignore") as fh:
@@ -881,17 +883,19 @@ def api_logs():
                     if level and f"[{level}]" not in line: continue
                     out.append(line.rstrip())
         except Exception: pass
-        if len(out) >= lines: break
     return jsonify({"logs": out[-lines:]})
 
 # ---------------- Video streaming ----------------
-def _mime(p: Path):
-    m, _ = mimetypes.guess_type(str(p))
-    if m: return m
-    return {".mp4":"video/mp4", ".mkv":"video/x-matroska"}.get(p.suffix.lower(),
-                                                              "application/octet-stream")
+def _mime_default(p: Path):
+    ext = p.suffix.lower()
+    return {
+        ".mp4": "video/mp4",
+        ".m4v": "video/mp4",
+        ".webm": "video/webm",
+        ".mkv": "video/x-matroska",
+    }.get(ext, mimetypes.guess_type(str(p))[0] or "application/octet-stream")
 
-def _stream_range(p: Path, mime: str):
+def _stream_range(p: Path, mime: str, download: bool = False):
     size = p.stat().st_size
     rng = request.headers.get("Range")
     start, end, status = 0, size - 1, 200
@@ -913,10 +917,12 @@ def _stream_range(p: Path, mime: str):
                 buf = f.read(min(chunk, rem))
                 if not buf: break
                 rem -= len(buf); yield buf
+    cd = "attachment" if download else "inline"
     headers = {
-        "Content-Type": mime, "Accept-Ranges":"bytes",
+        "Content-Type": mime,
+        "Accept-Ranges": "bytes",
         "Content-Length": str(length),
-        "Content-Disposition": f'inline; filename="{p.name}"',
+        "Content-Disposition": f'{cd}; filename="{p.name}"',
         "Cache-Control": "no-store",
     }
     if status == 206:
@@ -926,11 +932,16 @@ def _stream_range(p: Path, mime: str):
 @app.route("/stream/<int:eid>")
 @login_required
 def stream_video(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone(); c.close()
+    r = get_row(eid)
     if not r or not r["file_path"]: abort(404)
     full = DOWNLOAD_DIR / r["file_path"]
     if not full.is_file(): abort(404)
-    mime = _mime(full)
+
+    mime = _mime_default(full)
+    override = request.args.get("mime")
+    if override and override.startswith("video/"):
+        mime = override
+
     if request.args.get("mode") == "basic":
         return send_file(str(full), mimetype=mime, conditional=True)
     return _stream_range(full, mime)
@@ -938,17 +949,17 @@ def stream_video(eid):
 @app.route("/download/<int:eid>")
 @login_required
 def download_video(eid):
-    c = db(); r = c.execute("SELECT * FROM torrents WHERE id=?", (eid,)).fetchone(); c.close()
+    r = get_row(eid)
     if not r or not r["file_path"]: abort(404)
     full = DOWNLOAD_DIR / r["file_path"]
     if not full.is_file(): abort(404)
     return send_file(str(full), as_attachment=True, download_name=full.name)
 
 if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    # IMPORTANT: bind to localhost only — Cloudflare tunnel reaches it
+    app.run(host="127.0.0.1", port=5000, debug=False)
 PYEOF
 
-# Inject placeholder
 python3 - "$APP_DIR/app.py" "$DOWNLOAD_DIR" <<'PYEOF'
 import sys
 p, d = sys.argv[1], sys.argv[2]
@@ -959,91 +970,185 @@ PYEOF
 # [5/8] Templates
 # ------------------------------------------------------------
 cat > "$APP_DIR/templates/login.html" <<'HTML'
-<!DOCTYPE html><html><head><meta charset="utf-8"><title>Login</title>
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Login — Transmission Dashboard</title>
 <style>
-body{font-family:system-ui,sans-serif;background:#111;color:#eee;display:flex;
-     align-items:center;justify-content:center;height:100vh;margin:0}
-.card{background:#1c1c1c;padding:32px;border-radius:12px;width:320px}
-h1{margin:0 0 20px;font-size:20px}
-input{width:100%;padding:10px;margin-bottom:12px;background:#222;color:#eee;
-      border:1px solid #333;border-radius:6px;box-sizing:border-box}
-button{width:100%;padding:10px;background:#2563eb;color:#fff;border:none;
-       border-radius:6px;font-size:15px;cursor:pointer}
-.err{color:#f87171;margin-bottom:12px;font-size:13px}
+*{box-sizing:border-box}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+     background:#0f1115;color:#e6e9ef;display:flex;align-items:center;
+     justify-content:center;min-height:100vh;margin:0;padding:20px}
+.card{background:#1a1d24;padding:36px 32px;border-radius:14px;width:360px;
+      box-shadow:0 10px 40px rgba(0,0,0,.4);border:1px solid #262a33}
+h1{margin:0 0 6px;font-size:20px;font-weight:600;color:#fff}
+.sub{color:#8892a6;font-size:13px;margin-bottom:24px}
+input{width:100%;padding:11px 14px;margin-bottom:14px;background:#0f1115;
+      color:#e6e9ef;border:1px solid #2a2f3a;border-radius:8px;font-size:14px;
+      transition:border-color .15s,box-shadow .15s}
+input:focus{outline:none;border-color:#3b82f6;box-shadow:0 0 0 3px rgba(59,130,246,.15)}
+button{width:100%;padding:11px;background:#3b82f6;color:#fff;border:none;
+       border-radius:8px;font-size:14px;font-weight:500;cursor:pointer;
+       transition:background .15s}
+button:hover{background:#2563eb}
+.err{color:#f87171;background:rgba(248,113,113,.1);padding:10px 14px;
+     border-radius:8px;margin-bottom:16px;font-size:13px;border:1px solid rgba(248,113,113,.3)}
 </style></head><body>
-<div class="card"><h1>Transmission Dashboard</h1>
-{% if error %}<div class="err">{{ error }}</div>{% endif %}
-<form method="post">
-<input name="username" placeholder="Username" required>
-<input name="password" type="password" placeholder="Password" required>
-<button type="submit">Login</button>
-</form></div></body></html>
+<div class="card">
+  <h1>Transmission Dashboard</h1>
+  <div class="sub">Sign in to continue</div>
+  {% if error %}<div class="err">{{ error }}</div>{% endif %}
+  <form method="post">
+    <input name="username" placeholder="Username" autocomplete="username" required autofocus>
+    <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+    <button type="submit">Sign In</button>
+  </form>
+</div></body></html>
 HTML
 
 cat > "$APP_DIR/templates/dashboard.html" <<'HTML'
 <!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Transmission Dashboard</title>
 <style>
 *{box-sizing:border-box}
-body{font-family:system-ui,sans-serif;margin:0;padding:16px;background:#111;color:#eee}
-h1{margin:0;font-size:20px}
-.topbar{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
-.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:10px;margin-bottom:16px}
-.meta-card{background:#1c1c1c;padding:10px 14px;border-radius:8px}
-.meta-card .label{font-size:11px;color:#aaa;text-transform:uppercase;letter-spacing:.5px}
-.meta-card .value{font-size:18px;font-weight:600;margin-top:2px}
-.meta-card .sub{font-size:11px;color:#888;margin-top:2px}
-.mini-bar{height:4px;background:#333;border-radius:2px;overflow:hidden;margin-top:6px}
-.mini-bar>div{height:100%;background:#4ade80}
-.add-form{display:flex;gap:8px;margin-bottom:14px}
-.add-form input{flex:1;padding:9px;background:#222;color:#eee;border:1px solid #333;border-radius:6px}
-button{background:#333;color:#eee;border:1px solid #444;padding:5px 9px;border-radius:5px;
-       cursor:pointer;font-size:12px}
-button:hover{background:#444}
-button.primary{background:#2563eb;border-color:#2563eb}
-button.danger{background:#b91c1c;border-color:#b91c1c}
-button.warn{background:#ca8a04;border-color:#ca8a04}
-table{width:100%;border-collapse:collapse;background:#181818;border-radius:8px;overflow:hidden}
-th,td{padding:8px 10px;text-align:left;border-bottom:1px solid #2a2a2a;font-size:13px;vertical-align:middle}
-th{background:#222;font-weight:500;position:sticky;top:0}
-.prog-wrap{display:flex;flex-direction:column;gap:4px;min-width:150px}
-.prog-row{display:flex;align-items:center;gap:6px}
-.prog-label{font-size:10px;color:#aaa;width:14px}
-.bar{flex:1;height:7px;background:#333;border-radius:4px;overflow:hidden}
-.bar>div{height:100%;transition:width .3s}
-.dl-fill{background:#4ade80}.ul-fill{background:#60a5fa}
-.prog-val{font-size:11px;color:#bbb;width:38px;text-align:right}
-.status{padding:2px 7px;border-radius:4px;font-size:11px;font-weight:500;white-space:nowrap}
-.st-downloading{background:#2563eb}.st-seeding{background:#16a34a}
-.st-paused,.st-stopped{background:#444}
-.st-completed{background:#16a34a}
-.st-uploading{background:#0891b2}.st-uploaded{background:#059669}
-.st-upload_failed{background:#b91c1c}
-.st-deleted,.st-torrent_removed,.st-cancelled{background:#7f1d1d}
-.st-unknown,.st-checking,.st-queued{background:#ca8a04}
-.st-not_added,.st-not_found{background:#374151}
-.actions{display:flex;flex-wrap:wrap;gap:4px}
+html,body{margin:0;padding:0}
+body{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;
+     background:#0f1115;color:#e6e9ef;padding:20px;line-height:1.4}
+a{color:#60a5fa;text-decoration:none}
+a:hover{text-decoration:underline}
+
+.topbar{display:flex;justify-content:space-between;align-items:center;
+        margin-bottom:20px;padding-bottom:16px;border-bottom:1px solid #1e222a}
+.topbar h1{margin:0;font-size:20px;font-weight:600;color:#fff}
+.topbar .user-info{display:flex;align-items:center;gap:12px;font-size:13px;color:#8892a6}
+.role-badge{font-size:11px;padding:2px 8px;border-radius:10px;
+            background:#2a2f3a;color:#60a5fa;text-transform:uppercase;letter-spacing:.5px}
+
+.meta{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+      gap:12px;margin-bottom:20px}
+.meta-card{background:#1a1d24;border:1px solid #262a33;padding:14px 16px;
+           border-radius:10px;transition:border-color .15s}
+.meta-card:hover{border-color:#3a404d}
+.meta-card .label{font-size:11px;color:#8892a6;text-transform:uppercase;
+                  letter-spacing:.6px;font-weight:500}
+.meta-card .value{font-size:19px;font-weight:600;color:#fff;margin-top:4px}
+.meta-card .sub{font-size:11px;color:#6b7280;margin-top:3px}
+.mini-bar{height:5px;background:#2a2f3a;border-radius:3px;overflow:hidden;margin-top:8px}
+.mini-bar>div{height:100%;border-radius:3px;transition:width .4s ease}
+
+.add-form{display:flex;gap:8px;margin-bottom:18px}
+.add-form input{flex:1;padding:11px 14px;background:#1a1d24;color:#e6e9ef;
+                border:1px solid #262a33;border-radius:8px;font-size:14px}
+.add-form input:focus{outline:none;border-color:#3b82f6;
+                      box-shadow:0 0 0 3px rgba(59,130,246,.15)}
+
+button{background:#2a2f3a;color:#e6e9ef;border:1px solid #363c48;
+       padding:6px 10px;border-radius:6px;cursor:pointer;font-size:12px;
+       font-weight:500;transition:all .15s}
+button:hover{background:#363c48;border-color:#4a5260}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.primary{background:#3b82f6;border-color:#3b82f6;color:#fff}
+button.primary:hover{background:#2563eb;border-color:#2563eb}
+button.danger{background:#dc2626;border-color:#dc2626;color:#fff}
+button.danger:hover{background:#b91c1c}
+button.warn{background:#d97706;border-color:#d97706;color:#fff}
+button.warn:hover{background:#b45309}
+button.ok{background:#059669;border-color:#059669;color:#fff}
+
+.table-wrap{background:#1a1d24;border:1px solid #262a33;border-radius:10px;overflow:hidden}
+table{width:100%;border-collapse:collapse}
+th{background:#151820;color:#8892a6;font-weight:500;font-size:11px;
+   text-transform:uppercase;letter-spacing:.6px;padding:10px 12px;
+   text-align:left;border-bottom:1px solid #262a33;position:sticky;top:0;z-index:2}
+td{padding:10px 12px;border-bottom:1px solid #1e222a;font-size:13px;vertical-align:middle}
+tr:last-child td{border-bottom:none}
+tr:hover td{background:#1e222a}
+.name-cell{font-weight:500;color:#fff}
+.tag{font-size:10px;background:#2a2f3a;padding:2px 6px;border-radius:4px;
+     color:#8892a6;margin-top:3px;display:inline-block;font-family:monospace}
+.err-text{color:#f87171;font-size:11px;margin-top:4px}
+
+.prog-wrap{display:flex;flex-direction:column;gap:5px;min-width:160px}
+.prog-row{display:flex;align-items:center;gap:7px}
+.prog-label{font-size:11px;color:#8892a6;width:16px;font-weight:600}
+.bar{flex:1;height:8px;background:#2a2f3a;border-radius:4px;overflow:hidden}
+.bar>div{height:100%;transition:width .4s ease;border-radius:4px}
+.dl-fill{background:linear-gradient(90deg,#22c55e,#4ade80)}
+.ul-fill{background:linear-gradient(90deg,#3b82f6,#60a5fa)}
+.prog-val{font-size:11px;color:#b0b8c4;width:40px;text-align:right;font-variant-numeric:tabular-nums}
+
+.speed-cell{font-size:12px;font-variant-numeric:tabular-nums;white-space:nowrap}
+.speed-dl{color:#4ade80}
+.speed-ul{color:#60a5fa}
+.speed-sep{color:#4a5260;margin:0 4px}
+
+.status{padding:3px 8px;border-radius:5px;font-size:11px;font-weight:500;
+        white-space:nowrap;display:inline-block}
+.st-downloading{background:rgba(59,130,246,.2);color:#93c5fd}
+.st-seeding{background:rgba(34,197,94,.2);color:#86efac}
+.st-paused,.st-stopped{background:rgba(107,114,128,.2);color:#9ca3af}
+.st-completed{background:rgba(34,197,94,.2);color:#86efac}
+.st-uploading{background:rgba(8,145,178,.25);color:#67e8f9}
+.st-uploaded{background:rgba(5,150,105,.25);color:#6ee7b7}
+.st-upload_failed{background:rgba(220,38,38,.25);color:#fca5a5}
+.st-cancelled,.st-file_deleted,.st-torrent_removed{background:rgba(127,29,29,.4);color:#fca5a5}
+.st-unknown,.st-checking,.st-queued{background:rgba(217,119,6,.25);color:#fcd34d}
+.st-not_added,.st-not_found{background:rgba(55,65,81,.4);color:#9ca3af}
+
+.actions{display:flex;flex-wrap:wrap;gap:5px}
+
 .modal-backdrop{display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);
-                align-items:center;justify-content:center;z-index:100}
+                backdrop-filter:blur(4px);align-items:center;justify-content:center;
+                z-index:100;padding:20px}
 .modal-backdrop.open{display:flex}
-.modal{background:#1c1c1c;border-radius:10px;padding:16px;width:min(900px,95vw);
-       max-height:90vh;display:flex;flex-direction:column;gap:10px}
-.modal video{width:100%;max-height:70vh;background:#000;border-radius:6px}
-.modal .close{align-self:flex-end}
-.modal pre{background:#0a0a0a;color:#c0c0c0;padding:12px;border-radius:6px;
-           overflow:auto;font-size:11px;line-height:1.4;max-height:70vh;white-space:pre-wrap}
-.pagination{display:flex;gap:8px;align-items:center;margin-top:12px}
-.tag{font-size:10px;background:#333;padding:2px 6px;border-radius:3px;color:#aaa;margin-left:4px}
+.modal{background:#1a1d24;border:1px solid #262a33;border-radius:12px;
+       padding:18px;width:min(960px,100%);max-height:92vh;display:flex;
+       flex-direction:column;gap:12px;box-shadow:0 20px 60px rgba(0,0,0,.6)}
+.modal-head{display:flex;justify-content:space-between;align-items:center}
+.modal-title{font-weight:600;font-size:15px;color:#fff}
+.modal video{width:100%;max-height:65vh;background:#000;border-radius:8px;
+             outline:none}
+.modal-footer{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.mode-tabs{display:flex;gap:6px}
+.mode-tab{padding:6px 12px;border-radius:6px;background:#2a2f3a;color:#e6e9ef;
+          border:1px solid #363c48;cursor:pointer;font-size:12px}
+.mode-tab.active{background:#3b82f6;border-color:#3b82f6;color:#fff}
+.hint{color:#8892a6;font-size:12px}
+.warn-box{background:rgba(217,119,6,.15);border:1px solid rgba(217,119,6,.4);
+          color:#fcd34d;padding:8px 12px;border-radius:6px;font-size:12px;margin-top:6px}
+
+.modal pre{background:#0a0c10;color:#c0c8d4;padding:14px;border-radius:8px;
+           overflow:auto;font-size:11px;line-height:1.5;max-height:65vh;
+           font-family:"SF Mono",Monaco,Consolas,monospace;white-space:pre-wrap;
+           border:1px solid #262a33}
+.log-controls{display:flex;gap:8px;align-items:center;margin-bottom:4px;flex-wrap:wrap}
+.log-controls select{padding:6px 10px;background:#0f1115;color:#e6e9ef;
+                     border:1px solid #2a2f3a;border-radius:6px;font-size:12px}
+
+.pagination{display:flex;gap:10px;align-items:center;justify-content:center;
+            margin-top:16px;font-size:13px;color:#8892a6}
+.pagination button{padding:7px 14px}
+
+.empty{text-align:center;padding:40px 20px;color:#6b7280}
+.empty .icon{font-size:32px;margin-bottom:8px;opacity:.5}
+
+@media(max-width:768px){
+  body{padding:12px}
+  .meta{grid-template-columns:repeat(auto-fit,minmax(140px,1fr))}
+  th,td{padding:8px}
+  .meta-card{padding:10px 12px}
+}
 </style></head><body>
 
 <div class="topbar">
   <h1>Transmission Dashboard</h1>
-  <div>
-    <span style="margin-right:10px">{{ current_user }} <span class="tag">{{ current_role }}</span></span>
+  <div class="user-info">
+    <span>{{ current_user }}</span>
+    <span class="role-badge">{{ current_role }}</span>
     {% if is_admin %}
-      <button onclick="openLogs()" style="margin-right:8px">📋 Logs</button>
+      <button onclick="openLogs()">📋 Logs</button>
     {% endif %}
-    <a href="/logout" style="color:#93c5fd">Logout</a>
+    <a href="/logout">Logout</a>
   </div>
 </div>
 
@@ -1051,52 +1156,66 @@ th{background:#222;font-weight:500;position:sticky;top:0}
 
 {% if is_admin %}
 <form class="add-form" onsubmit="addTorrent(event)">
-  <input id="addUrl" placeholder="Magnet link or .torrent URL" />
+  <input id="addUrl" placeholder="Magnet link or .torrent URL" autocomplete="off">
   <button type="submit" class="primary">Add Torrent</button>
 </form>
 {% endif %}
 
+<div class="table-wrap">
 <table>
 <thead><tr>
-  <th style="width:32%">Name</th>
-  <th style="width:12%">Status</th>
+  <th style="width:28%">Name</th>
+  <th style="width:11%">Status</th>
   <th style="width:18%">Progress</th>
   <th style="width:8%">Size</th>
-  <th style="width:10%">Speed</th>
-  <th style="width:20%">Actions</th>
+  <th style="width:14%">Speed</th>
+  <th style="width:21%">Actions</th>
 </tr></thead>
 <tbody id="list"></tbody>
 </table>
+</div>
 
 <div class="pagination" id="pagination"></div>
 
+<!-- Video modal -->
 <div class="modal-backdrop" id="videoModal">
   <div class="modal">
-    <button class="close" onclick="closeVideo()">✕ Close</button>
-    <div id="videoTitle" style="font-weight:600"></div>
+    <div class="modal-head">
+      <div class="modal-title" id="videoTitle"></div>
+      <button onclick="closeVideo()">✕ Close</button>
+    </div>
     <video id="videoPlayer" controls preload="metadata"></video>
-    <div style="display:flex;gap:12px">
-      <a id="downloadLink" href="#" style="color:#93c5fd">Download</a>
-      <a id="basicLink" href="#" style="color:#93c5fd;font-size:12px">Basic stream</a>
+    <div id="videoWarn"></div>
+    <div class="modal-footer">
+      <div class="mode-tabs" id="modeTabs">
+        <button class="mode-tab active" onclick="switchMode('optimized')">Optimised</button>
+        <button class="mode-tab" onclick="switchMode('basic')">Basic</button>
+        <button class="mode-tab" onclick="switchMode('mp4')">Force MP4</button>
+      </div>
+      <span class="hint" id="modeHint"></span>
+      <a id="downloadLink" href="#" style="margin-left:auto">⬇ Download</a>
     </div>
   </div>
 </div>
 
+<!-- Logs modal -->
 <div class="modal-backdrop" id="logsModal">
   <div class="modal">
-    <button class="close" onclick="closeLogs()">✕ Close</button>
-    <div style="display:flex;gap:8px;align-items:center;margin-bottom:6px">
-      <strong>Application logs</strong>
-      <select id="logLevel" onchange="refreshLogs()" style="background:#222;color:#eee;border:1px solid #333;border-radius:4px;padding:4px">
+    <div class="modal-head">
+      <div class="modal-title">Application logs (last 7 days)</div>
+      <button onclick="closeLogs()">✕ Close</button>
+    </div>
+    <div class="log-controls">
+      <select id="logLevel" onchange="refreshLogs()">
         <option value="">All levels</option>
         <option value="INFO">INFO</option>
         <option value="WARNING">WARNING</option>
         <option value="ERROR">ERROR</option>
       </select>
-      <button onclick="refreshLogs()">Refresh</button>
-      <span style="color:#888;font-size:12px">last 7 days</span>
+      <button onclick="refreshLogs()">↻ Refresh</button>
+      <span class="hint">Showing up to 500 newest lines</span>
     </div>
-    <pre id="logContent">Loading...</pre>
+    <pre id="logContent">Loading…</pre>
   </div>
 </div>
 
@@ -1105,14 +1224,15 @@ const IS_ADMIN = {{ 'true' if is_admin else 'false' }};
 const STATUS_LABEL = {
   "paused":"Paused","downloading":"Downloading","seeding":"Seeding",
   "checking":"Checking","queued":"Queued","completed":"Completed",
-  "uploading":"Uploading","uploaded":"Uploaded","upload_failed":"Upload failed",
-  "cancelled":"Cancelled","file_deleted":"File deleted",
-  "torrent_removed":"Removed","not_added":"Not added",
-  "not_found":"Not found","unknown":"Unknown",
+  "uploading":"Uploading to GoFile","uploaded":"Uploaded",
+  "upload_failed":"Upload failed","cancelled":"Cancelled",
+  "file_deleted":"File deleted","torrent_removed":"Removed",
+  "not_added":"Not added","not_found":"Not found","unknown":"Unknown",
 };
+
 function fmtBytes(n){ if(!n) return "0 B"; const u=["B","KB","MB","GB","TB"]; let i=0;
-  while(n>=1024 && i<u.length-1){n/=1024;i++;} return n.toFixed(2)+" "+u[i]; }
-function fmtSpeed(n){ return fmtBytes(n||0)+"/s"; }
+  while(n>=1024&&i<u.length-1){n/=1024;i++;} return n.toFixed(2)+" "+u[i]; }
+function fmtSpeed(n){ if(!n) return "0 B/s"; return fmtBytes(n)+"/s"; }
 function esc(s){ return String(s).replace(/[&<>"']/g,c=>({
   "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 
@@ -1120,6 +1240,7 @@ function computeStatus(t){
   if(t.upload_status === "completed") return "uploaded";
   if(t.upload_status === "uploading") return "uploading";
   if(t.upload_status === "failed")    return "upload_failed";
+  if(t.upload_status === "cancelled") return "cancelled";
   if(t.file_deleted && t.torrent_removed) return "cancelled";
   if(t.file_deleted) return "file_deleted";
   if(t.torrent_removed) return "completed";
@@ -1130,26 +1251,26 @@ function computeStatus(t){
 async function refreshMeta(){
   try{
     const m = await fetch("/api/metadata").then(r=>r.json());
-    const d=m.disk||{}, r=m.ram||{}, c=m.cpu||{};
+    const d=m.disk||{}, r=m.ram||{};
     document.getElementById("meta").innerHTML = `
       <div class="meta-card"><div class="label">Disk</div>
         <div class="value">${d.used_gb||0} / ${d.total_gb||0} GB</div>
-        <div class="sub">${d.percent||0}%</div>
-        <div class="mini-bar"><div style="width:${d.percent||0}%"></div></div></div>
+        <div class="sub">${d.percent||0}% used</div>
+        <div class="mini-bar"><div style="width:${d.percent||0}%;background:#4ade80"></div></div></div>
       <div class="meta-card"><div class="label">Downloads dir</div>
-        <div class="value">${m.downloads_gb||0} GB</div>
-        <div class="sub">${m.active||0} active</div></div>
+        <div class="value">${m.downloads_gb||0} / ${m.max_dir_gb||50} GB</div>
+        <div class="sub">${m.active||0} active · cap ${m.max_dir_gb||50}GB</div>
+        <div class="mini-bar"><div style="width:${Math.min(100,(m.downloads_gb||0)/(m.max_dir_gb||50)*100)}%;background:#3b82f6"></div></div></div>
       <div class="meta-card"><div class="label">Download</div>
-        <div class="value" style="color:#4ade80">${fmtSpeed(m.download_speed)}</div></div>
+        <div class="value" style="color:#4ade80">${fmtSpeed(m.download_speed)}</div>
+        <div class="sub">aggregate</div></div>
       <div class="meta-card"><div class="label">Upload</div>
-        <div class="value" style="color:#60a5fa">${fmtSpeed(m.upload_speed)}</div></div>
+        <div class="value" style="color:#60a5fa">${fmtSpeed(m.upload_speed)}</div>
+        <div class="sub">torrent + GoFile</div></div>
       <div class="meta-card"><div class="label">RAM</div>
         <div class="value">${r.used_gb||0} / ${r.total_gb||0} GB</div>
-        <div class="sub">${r.percent||0}%</div>
-        <div class="mini-bar"><div style="width:${r.percent||0}%;background:#a78bfa"></div></div></div>
-      <div class="meta-card"><div class="label">CPU</div>
-        <div class="value">${c.percent!=null?c.percent+"%":"-"}</div>
-        <div class="sub">load ${c.load!=null?c.load:"-"}</div></div>`;
+        <div class="sub">${r.percent||0}% used</div>
+        <div class="mini-bar"><div style="width:${r.percent||0}%;background:#a78bfa"></div></div></div>`;
   }catch(e){}
 }
 
@@ -1165,33 +1286,34 @@ async function refreshItems(page){
       const status = computeStatus(t);
       const name = t.name || "Unnamed";
       const size = t.total_size || t.size_bytes || 0;
-      const speed = `${fmtSpeed(t.download_rate)} / ${fmtSpeed(t.upload_rate)}`;
+      const dlSpeed = t.download_rate || 0;
+      const ulSpeed = t.effective_upload_rate || 0;
 
       let actions = "";
       if(t.has_local_file){
-        actions += `<button class="primary" onclick="play(${t.id},'${esc(name).replace(/'/g,"\\'")}')">▶ Play</button>`;
-        actions += `<a href="/download/${t.id}" style="display:inline-block;background:#333;color:#eee;border:1px solid #444;padding:5px 9px;border-radius:5px;font-size:12px;text-decoration:none">⬇</a>`;
+        actions += `<button class="primary" onclick="play(${t.id},'${esc(name).replace(/'/g,"\\'")}','${esc(t.file_path||'').split('.').pop()}')">▶ Play</button>`;
+        actions += `<a href="/download/${t.id}" style="display:inline-block;background:#2a2f3a;color:#e6e9ef;border:1px solid #363c48;padding:6px 10px;border-radius:6px;font-size:12px;text-decoration:none">⬇</a>`;
       }
       if(t.gofile_url){
-        actions += `<a href="${esc(t.gofile_url)}" target="_blank" style="display:inline-block;background:#059669;color:#fff;padding:5px 9px;border-radius:5px;font-size:12px;text-decoration:none">GoFile</a>`;
+        actions += `<a href="${esc(t.gofile_url)}" target="_blank" style="display:inline-block;background:#059669;color:#fff;padding:6px 10px;border-radius:6px;font-size:12px;text-decoration:none">GoFile</a>`;
       }
-      // Everyone: resubmit + cancel (for incomplete)
-      actions += `<button onclick="act('resubmit',${t.id})" title="Re-run: reuse file if present, else re-download">↻ Resubmit</button>`;
-      if(!(t.file_deleted && t.torrent_removed)){
-        actions += `<button class="danger" onclick="cancel(${t.id})" title="Remove torrent + part file">✕ Cancel</button>`;
+      actions += `<button onclick="act('resubmit',${t.id})" title="Reuse file if present, else re-download">↻ Resubmit</button>`;
+      if(status !== "cancelled" && status !== "file_deleted"){
+        actions += `<button class="danger" onclick="cancel(${t.id})" title="Remove torrent and file">✕ Cancel</button>`;
       }
-      // Admin only: pause/resume + delete variants
       if(IS_ADMIN){
-        if(t.can_pause) actions += `<button onclick="act('pause',${t.id})">⏸</button>`;
-        if(t.can_resume) actions += `<button onclick="act('resume',${t.id})">▶</button>`;
-        actions += `<button class="warn" onclick="del('delete-torrent',${t.id})" title="Remove from Transmission, keep file">🗑 Torrent</button>`;
+        if(t.can_pause) actions += `<button onclick="act('pause',${t.id})" title="Pause">⏸</button>`;
+        if(t.can_resume) actions += `<button onclick="act('resume',${t.id})" title="Resume">▶</button>`;
         actions += `<button class="warn" onclick="del('delete-file',${t.id})" title="Delete file only">🗑 File</button>`;
         actions += `<button class="danger" onclick="del('delete-entry',${t.id})" title="Delete DB entry">🗑 Entry</button>`;
       }
+
       return `<tr>
-        <td><div style="font-weight:500">${esc(name)}</div>
-            ${t.unique_key?`<div class="tag">${esc(t.unique_key)}</div>`:""}
-            ${t.upload_error?`<div style="color:#f87171;font-size:11px;margin-top:2px">${esc(t.upload_error)}</div>`:""}</td>
+        <td>
+          <div class="name-cell">${esc(name)}</div>
+          ${t.unique_key?`<span class="tag">${esc(t.unique_key)}</span>`:""}
+          ${t.upload_error?`<div class="err-text">${esc(t.upload_error)}</div>`:""}
+        </td>
         <td><span class="status st-${status}">${STATUS_LABEL[status]||status}</span></td>
         <td><div class="prog-wrap">
           <div class="prog-row"><span class="prog-label">↓</span>
@@ -1202,14 +1324,18 @@ async function refreshItems(page){
             <span class="prog-val">${ulPct.toFixed(0)}%</span></div>
         </div></td>
         <td>${fmtBytes(size)}</td>
-        <td>${speed}</td>
+        <td class="speed-cell">
+          <span class="speed-dl">↓ ${fmtSpeed(dlSpeed)}</span>
+          <span class="speed-sep">·</span>
+          <span class="speed-ul">↑ ${fmtSpeed(ulSpeed)}</span>
+        </td>
         <td><div class="actions">${actions}</div></td>
       </tr>`;
     }).join("");
     document.getElementById("list").innerHTML = rows ||
-      '<tr><td colspan="6" style="text-align:center;padding:24px;color:#666">No torrents</td></tr>';
+      '<tr><td colspan="6"><div class="empty"><div class="icon">📭</div>No torrents yet</div></td></tr>';
     renderPagination();
-  }catch(e){}
+  }catch(e){ console.error(e); }
 }
 
 function renderPagination(){
@@ -1229,9 +1355,8 @@ async function act(action, id){
 
 async function del(action, id){
   const msgs = {
-    "delete-torrent":"Remove torrent from Transmission? File stays.",
-    "delete-file":"Delete the file from disk?",
-    "delete-entry":"Delete DB entry? Also removes torrent and (if last reference) the file.",
+    "delete-file": "Delete the file from disk? Torrent will be paused.",
+    "delete-entry": "Delete DB entry? Also removes torrent and (if last reference) the file.",
   };
   if(!confirm(msgs[action]||"Delete?")) return;
   const r = await fetch(`/api/items/${id}/${action}`, {method:"DELETE"}).then(r=>r.json());
@@ -1240,7 +1365,7 @@ async function del(action, id){
 }
 
 async function cancel(id){
-  if(!confirm("Cancel this torrent and delete its part file?")) return;
+  if(!confirm("Cancel this torrent and delete its file?")) return;
   const r = await fetch(`/api/items/${id}/cancel`, {method:"POST"}).then(r=>r.json());
   if(r.error) alert(r.error);
   refreshItems(); refreshMeta();
@@ -1258,14 +1383,52 @@ async function addTorrent(e){
   else { document.getElementById("addUrl").value=""; refreshItems(1); }
 }
 
-function play(id, name){
-  const v = document.getElementById("videoPlayer");
-  v.src = `/stream/${id}`;
-  document.getElementById("downloadLink").href = `/download/${id}`;
-  document.getElementById("basicLink").href = `/stream/${id}?mode=basic`;
+/* ---------- Video player ---------- */
+let currentVideo = {id: null, ext: null, mode: "optimized"};
+
+function play(id, name, ext){
+  currentVideo = {id, ext: (ext||"").toLowerCase(), mode: "optimized"};
   document.getElementById("videoTitle").textContent = name||"";
+  document.getElementById("downloadLink").href = `/download/${id}`;
+  loadVideo();
   document.getElementById("videoModal").classList.add("open");
+}
+function switchMode(mode){
+  currentVideo.mode = mode;
+  document.querySelectorAll(".mode-tab").forEach(b => b.classList.remove("active"));
+  const idx = {optimized:0, basic:1, mp4:2}[mode];
+  document.querySelectorAll(".mode-tab")[idx].classList.add("active");
+  loadVideo();
+}
+function loadVideo(){
+  const v = document.getElementById("videoPlayer");
+  const {id, ext, mode} = currentVideo;
+  let url = `/stream/${id}`;
+  const hint = document.getElementById("modeHint");
+  const warn = document.getElementById("videoWarn");
+  v.pause(); v.removeAttribute("src"); v.load();
+  warn.innerHTML = "";
+  if(mode === "basic"){ url += "?mode=basic"; hint.textContent = "Flask send_file (universal fallback)"; }
+  else if(mode === "mp4"){ url += "?mime=video/mp4"; hint.textContent = "Forced MP4 MIME (try for MKV on Chrome/Firefox)"; }
+  else { hint.textContent = "Range-based chunked stream (best for seeking)"; }
+  v.src = url; v.load();
   v.play().catch(()=>{});
+  // Warn if browser likely can't play the container
+  const test = document.createElement('video');
+  if(ext === "mkv"){
+    const can = test.canPlayType('video/x-matroska');
+    const canMp4 = test.canPlayType('video/mp4');
+    if(!can && mode !== "mp4"){
+      warn.innerHTML = `<div class="warn-box">Your browser may not play MKV directly.
+        Try <b>Force MP4</b> — if that fails, download the file and use VLC.</div>`;
+    } else if(!can && !canMp4){
+      warn.innerHTML = `<div class="warn-box">This browser cannot play MKV or MP4.
+        Please download the file and use VLC.</div>`;
+    }
+  } else if(!test.canPlayType(`video/${ext || "mp4"}`)){
+    warn.innerHTML = `<div class="warn-box">Container <b>.${ext}</b> may not be
+      supported here. Try <b>Basic</b> or download and use VLC.</div>`;
+  }
 }
 function closeVideo(){
   const v = document.getElementById("videoPlayer");
@@ -1273,13 +1436,14 @@ function closeVideo(){
   document.getElementById("videoModal").classList.remove("open");
 }
 
+/* ---------- Logs ---------- */
 async function refreshLogs(){
   const level = document.getElementById("logLevel").value;
   const el = document.getElementById("logContent");
-  el.textContent = "Loading...";
+  el.textContent = "Loading…";
   try{
     const r = await fetch(`/api/logs?lines=500&level=${level}`).then(r=>r.json());
-    el.textContent = (r.logs||[]).join("\n") || "(no logs)";
+    el.textContent = (r.logs||[]).join("\n") || "(no logs yet)";
     el.scrollTop = el.scrollHeight;
   }catch(e){ el.textContent = "Failed to load logs."; }
 }
@@ -1337,7 +1501,7 @@ sleep 2
 systemctl is-active --quiet transmission-dashboard || {
     systemctl status transmission-dashboard --no-pager >&2; exit 1;
 }
-echo "Dashboard running on http://127.0.0.1:5000"
+echo "Dashboard running on http://127.0.0.1:5000 (localhost only)"
 
 # ------------------------------------------------------------
 # [7/8] cloudflared
@@ -1354,9 +1518,9 @@ fi
 cloudflared --version
 
 # ------------------------------------------------------------
-# [8/8] Cloudflare quick tunnel
+# [8/8] Cloudflare tunnel + firewall (deny 9091 public)
 # ------------------------------------------------------------
-echo "=== [8/8] Starting Cloudflare quick tunnel ==="
+echo "=== [8/8] Cloudflare tunnel + firewall ==="
 pkill -f "cloudflared tunnel --url" 2>/dev/null || true
 systemctl stop cloudflared-quick 2>/dev/null || true
 
@@ -1390,9 +1554,12 @@ for i in $(seq 1 20); do
     sleep 1
 done
 
+# Firewall — explicitly deny 9091 and 5000 from outside
 if command -v ufw >/dev/null 2>&1; then
-    ufw allow 9091/tcp >/dev/null 2>&1 || true
-    ufw allow 5000/tcp >/dev/null 2>&1 || true
+    ufw deny 9091/tcp >/dev/null 2>&1 || true
+    ufw deny 5000/tcp >/dev/null 2>&1 || true
+    ufw deny 51413/tcp >/dev/null 2>&1 || true
+    ufw deny 51413/udp >/dev/null 2>&1 || true
 fi
 
 echo
@@ -1402,12 +1569,15 @@ echo "============================================================"
 echo " OS:             ${PRETTY_NAME:-unknown}"
 echo " Target user:    $TARGET_USER"
 echo " Download dir:   $DOWNLOAD_DIR"
-echo " Limits:         dir=${MAX_DOWNLOAD_SIZE_GB}GB  per-torrent=${MAX_TORRENT_SIZE_GB}GB  queue=${MAX_QUEUE_SIZE}"
-echo " Transmission:   http://127.0.0.1:9091  ($TX_SERVICE)"
-echo " Dashboard:      http://127.0.0.1:5000  (transmission-dashboard)"
+echo " Limits:         dir=${MAX_DOWNLOAD_SIZE_GB}GB · per-torrent=${MAX_TORRENT_SIZE_GB}GB · queue=${MAX_QUEUE_SIZE}"
+echo " Transmission:   http://127.0.0.1:9091  (localhost only, whitelisted)"
+echo " Dashboard:      http://127.0.0.1:5000  (localhost only)"
 [[ -n "$PUBLIC_URL" ]] && echo " Public URL:     $PUBLIC_URL" \
                        || echo " Public URL:     (check /tmp/cloudflared.log)"
 echo
 echo " Logins:         admin / admin123   |   user / user123"
-echo " Logs:           $LOG_DIR  (daily rotation, 7-day retention)"
+echo " Logs:           $LOG_DIR  (7-day retention)"
+echo
+echo " Firewall: 9091 / 5000 / 51413 denied from public."
+echo " Only the Cloudflare tunnel reaches the dashboard."
 echo "============================================================"
